@@ -133,3 +133,15 @@ test("monitoring counts mismatches separately from unknown comparisons and rende
   assert.match(text, /\| eastcoastsupra \| 2 \/ 2 \| 2 \/ 2 \| 2 \/ 2 \|/);
   assert.doesNotMatch(text, /above|below|quantityAgrees|PRIVATE|T14-|price:|quantity:/);
 });
+
+test("inventory review reuses ephemeral reads once per canary without adding requests or leaking raw data", async () => {
+  let reads = 0, inspected = 0;
+  const result = await auditSiteConnection({ site: { key: "eastcoastsupra" }, itemIds: ["100", "101"],
+    supplier: { async getAccessToken() { return "SECRET"; }, async get() { reads++; return { private: "RAW_PRIVATE" }; } },
+    storefront: { async findProductsBySku() { return []; } },
+    inspectInventorySample: async sample => { inspected++; assert.equal(sample.item.private, "RAW_PRIVATE"); assert.ok(sample.observedAt); }
+  });
+  assert.equal(reads, 10);
+  assert.equal(inspected, 2);
+  assert.doesNotMatch(JSON.stringify(result), /RAW_PRIVATE|SECRET|observedAt/);
+});

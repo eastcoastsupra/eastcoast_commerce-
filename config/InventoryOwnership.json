@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "enabled": false,
+  "maxSourceAgeSeconds": 300,
+  "maxPlanAgeSeconds": 300,
+  "stores": {
+    "eastcoastsupra": { "ownershipReviewed": false, "stockMode": null, "sharedLocalStock": null, "evidenceUrl": null, "approvals": [] },
+    "ecbmw": { "ownershipReviewed": false, "stockMode": null, "sharedLocalStock": null, "evidenceUrl": null, "approvals": [] }
+  }
+}

@@ -110,7 +110,7 @@ export function compareCanary({ item, pricing, inventory, content, fitment, prod
   };
 }
 
-export async function auditSiteConnection({ site, supplier, storefront, itemIds = CONNECTION_CANARIES[site?.key], now = () => new Date().toISOString(), checkpoint = async () => {} }) {
+export async function auditSiteConnection({ site, supplier, storefront, itemIds = CONNECTION_CANARIES[site?.key], now = () => new Date().toISOString(), checkpoint = async () => {}, inspectInventorySample = async () => {} }) {
   if (!CONNECTION_CANARIES[site?.key] || !Array.isArray(itemIds) || itemIds.length !== 2 || itemIds.some(id => !validId(id)) || new Set(itemIds).size !== itemIds.length) throw new Error("Invalid bounded connection audit selection");
   const result = { site: site.key, checkedAt: now(), status: "unverified", readOnly: true,
     productionApi: "https://api.turn14.com", authentication: "unverified", canaries: [],
@@ -119,6 +119,7 @@ export async function auditSiteConnection({ site, supplier, storefront, itemIds 
   catch (error) { result.authentication = "failed"; result.authenticationHttpStatus = safeStatus(error); }
   for (const [index, itemId] of itemIds.entries()) {
     const responses = {};
+    const sourceReadAt = [];
     const sample = { sample: index + 1, checkedAt: now(), requests: {} };
     result.canaries.push(sample);
     // Sequential physical starts use the existing shared repository lane.
@@ -128,7 +129,11 @@ export async function auditSiteConnection({ site, supplier, storefront, itemIds 
       ["fitment", `/v1/items/fitment/${itemId}`]
     ]) {
       if (result.authentication !== "verified working") { sample.requests[kind] = { status: "unverified", reason: "authentication-failed" }; continue; }
-      try { responses[kind] = await supplier.get(path); sample.requests[kind] = { status: "verified working" }; }
+      try {
+        responses[kind] = await supplier.get(path);
+        if (["item", "pricing", "inventory"].includes(kind)) sourceReadAt.push(now());
+        sample.requests[kind] = { status: "verified working" };
+      }
       catch (error) { sample.requests[kind] = { status: "failed", httpStatus: safeStatus(error) }; }
     }
     let product;
@@ -139,6 +144,9 @@ export async function auditSiteConnection({ site, supplier, storefront, itemIds 
         sample.requests.storefront = { status: product?.sku === `T14-${itemId}` ? "verified working" : "unverified" };
       } else sample.requests.storefront = { status: "unverified", reason: matches.length ? "ambiguous-managed-product" : "managed-product-not-found" };
     } catch (error) { sample.requests.storefront = { status: "failed", httpStatus: safeStatus(error) }; }
+    // Reuse ephemeral source/store reads for a separate aggregate-only stock
+    // review. Never copy raw responses or product records into this report.
+    await inspectInventorySample({ site, itemId, ...responses, product, observedAt: sourceReadAt.sort()[0] });
     sample.comparison = compareCanary({ ...responses, product, itemId });
     await checkpoint(result);
   }
