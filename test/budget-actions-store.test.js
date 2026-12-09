@@ -110,9 +110,9 @@ test('source pins, unexpected Jobs, and a current job that completed all stop be
 });
 
 test('an old retried run below the watermark and a deleted watermark boundary are never silently skipped',async t=>{
-  await t.test('old retry',async t=>{const f=await fixture(t);f.historical('900',{head_sha:f.run.head_sha,run_number:9,created_at:'2026-12-08T12:00:00Z'});const store=await f.create();await store.reserve(1);
+  await t.test('old retry',async t=>{const f=await fixture(t);f.historical('900',{head_sha:f.run.head_sha,run_number:9,created_at:'2026-12-08T12:00:00Z',updated_at:'2026-12-08T12:01:00Z'});const store=await f.create();await store.reserve(1);
     f.runs.get('900').run_attempt=2;await rejects(store.reserve(1),'BUDGET_ACTIONS_PRODUCER_HEADER_INVALID');assert.equal(f.state().ledger.reservations.length,1);});
-  await t.test('deleted watermark',async t=>{const f=await fixture(t),path='.github/workflows/curated-refresh.yml',d=f.definitions.get(path);f.historical('900',{head_sha:f.run.head_sha,path,workflow_id:d.id,run_number:9,created_at:'2026-12-08T12:00:00Z'});
+  await t.test('deleted watermark',async t=>{const f=await fixture(t),path='.github/workflows/curated-refresh.yml',d=f.definitions.get(path);f.historical('900',{head_sha:f.run.head_sha,path,workflow_id:d.id,run_number:9,created_at:'2026-12-08T12:00:00Z',updated_at:'2026-12-08T12:01:00Z'});
     const store=await f.create();await store.reserve(1);f.runs.delete('900');await rejects(store.reserve(1),'BUDGET_ACTIONS_WORKFLOW_WATERMARK_MISSING');assert.equal(f.state().ledger.reservations.length,1);});
 });
 
@@ -148,4 +148,12 @@ test('exact pinned bootstrap source may have reviewed static imports before its 
   h.entrySource=Object.values(h.entrySources)[0];assert.ok(verifyActionsBudgetProducerHeader(h,options));
   const changed=structuredClone(h);changed.entrySources[Object.keys(h.entrySources)[0]]=f.gitFile(Object.keys(h.entrySources)[0],"await fetch('https://api.turn14.com/v1/items');\n"+Buffer.from(h.entrySource.content,'base64').toString('utf8'));
   assert.throws(()=>verifyActionsBudgetProducerHeader(changed,options),{code:'BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID'});
+});
+
+
+test('a pre-cutover-created worker that completes after cutover must authenticate instead of escaping the historical seed',async t=>{
+ const f=await fixture(t),old=f.historical('900',{head_sha:f.run.head_sha,run_number:9,created_at:'2026-12-08T12:00:00Z',updated_at:'2026-12-09T12:00:30Z'});
+ const header=f.headerFor(old);header.sourcePolicy=f.gitFile('config/turn14-budget-policy.json',{...f.policy,enabled:false});f.headers.set('900',header);
+ const store=await f.create();await rejects(store.reserve(1),'BUDGET_ACTIONS_PRODUCER_SOURCE_POLICY_INVALID');
+ assert.equal(f.state().ledger.reservations.length,0);assert.equal(f.sdkCalls.length,0);
 });

@@ -281,9 +281,9 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
       const d=definitions.get(path),old=history.workflowWatermarks[path];if(d.path!==path||!Number.isSafeInteger(d.id)||d.id<1||d.state!=='active'||old&&old.workflowId!==d.id)fail('BUDGET_ACTIONS_HISTORY_DEFINITION_CHANGED');
       const rows=await list(`${base}/actions/workflows/${name}/runs`,'workflow_runs');
       if(old?.checkedThroughRunNumber>0&&!rows.some(r=>r.run_number===old.checkedThroughRunNumber))fail('BUDGET_ACTIONS_WORKFLOW_WATERMARK_MISSING');let maximum=old?.checkedThroughRunNumber??0;
-      for(const r of rows){if(r.workflow_id!==d.id||r.path!==path||!Number.isSafeInteger(r.run_number)||r.run_number<1)fail('BUDGET_ACTIONS_HISTORY_RUN_INVALID');
+      for(const r of rows){if(r.workflow_id!==d.id||r.path!==path||!Number.isSafeInteger(r.run_number)||r.run_number<1||!Number.isFinite(Date.parse(r.created_at))||!Number.isFinite(Date.parse(r.updated_at)))fail('BUDGET_ACTIONS_HISTORY_RUN_INVALID');
         maximum=Math.max(maximum,r.run_number);
-        if((r.run_number>(old?.checkedThroughRunNumber??0)||r.status!=='completed'||r.run_attempt!==1)&&(Date.parse(r.created_at)>=config.activation.notBeforeMs||r.status!=='completed'||r.run_attempt!==1))runs.set(String(r.id),r);}
+        if((r.run_number>(old?.checkedThroughRunNumber??0)||r.status!=='completed'||r.run_attempt!==1)&&(Date.parse(r.created_at)>=config.activation.notBeforeMs||Date.parse(r.updated_at)>=config.activation.notBeforeMs||r.status!=='completed'||r.run_attempt!==1))runs.set(String(r.id),r);}
       if(old&&maximum-old.checkedThroughRunNumber!==new Set(rows.filter(r=>r.run_number>old.checkedThroughRunNumber).map(r=>r.run_number)).size)fail('BUDGET_ACTIONS_WORKFLOW_RUN_GAP');
       history.workflowWatermarks[path]={workflowId:d.id,checkedThroughRunNumber:maximum};
     }
