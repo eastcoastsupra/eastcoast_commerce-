@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { auditSiteConnection, compareCanary } from "../src/sync/connectionAudit.js";
+import { auditSiteConnection, compareCanary, connectionAuditExitCode } from "../src/sync/connectionAudit.js";
 
 const itemId = "100";
 const fixture = () => ({ itemId,
@@ -10,7 +10,7 @@ const fixture = () => ({ itemId,
   inventory: { data: [{ id: itemId, attributes: { inventory: { "01": 3 }, manufacturer: { stock: 99 } } }] },
   content: { data: [{ id: itemId, descriptions: [{ type: "marketing", description: "PRIVATE" }], files: [{ id: "image", type: "Image", file_extension: "jpg", links: [{ url: "https://example.test/private.jpg" }] }] }] },
   fitment: { data: { id: itemId, attributes: { vehicle_ids: ["100", "101"], late_models_only: false } } },
-  product: { id: "private-product-id", sku: "T14-100", brand: "Example", visible: true, description: "Manufacturer part number: AB-1", priceData: { price: 10 }, stock: { inStock: true }, media: { items: [{}] } }
+  product: { id: "private-product-id", sku: "T14-100", brand: "Example", visible: true, description: "Manufacturer part number: AB-1", priceData: { price: 10 }, stock: { inStock: true, trackInventory: true, quantity: 3 }, media: { items: [{}] } }
 });
 
 test("connection comparisons expose relations and counts without source records or wholesale fields", () => {
@@ -23,6 +23,7 @@ test("connection comparisons expose relations and counts without source records 
   assert.equal(result.source.decodedApplicationsVerified, false);
   assert.equal(result.storefront.priceVersusSupplierRetailReference, "equal");
   assert.equal(result.storefront.availabilityAgrees, true);
+  assert.equal(result.storefront.quantityAgrees, true);
   assert.equal(result.storefront.manufacturerPartNumberPresent, true);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE|AB-1|T14-|example.test|purchase_cost|private-product-id/);
 });
@@ -39,6 +40,26 @@ test("malformed, missing or duplicate supplier evidence never becomes availabili
   assert.equal(result.source.fitmentAccess, "unverified");
   assert.equal(result.storefront.priceVersusSupplierRetailReference, "unverified");
   assert.equal(result.storefront.availabilityAgrees, null);
+  assert.equal(result.storefront.quantityAgrees, null);
+});
+
+test("tracked stock quantity compares safely including zero without exposing numbers", () => {
+  const value = fixture();
+  value.product.stock.quantity = 2;
+  assert.equal(compareCanary(value).storefront.quantityAgrees, false);
+  value.inventory.data[0].attributes.inventory["01"] = 0;
+  value.product.stock.quantity = 0;
+  assert.equal(compareCanary(value).storefront.quantityAgrees, true);
+  for (const quantity of [undefined, null, "0", -1, 0.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    value.product.stock.quantity = quantity;
+    assert.equal(compareCanary(value).storefront.quantityAgrees, null);
+  }
+  value.product.stock.quantity = 0;
+  value.product.stock.trackInventory = false;
+  assert.equal(compareCanary(value).storefront.quantityAgrees, null);
+  value.product.stock.trackInventory = true;
+  value.inventory.data = [];
+  assert.equal(compareCanary(value).storefront.quantityAgrees, null);
 });
 
 test("Wix read price and write priceData representations agree or remain unverified on conflict", () => {
@@ -77,4 +98,19 @@ test("authentication failure stops supplier reads but independently tests store 
   assert.equal(result.authenticationHttpStatus, 401);
   assert.equal(queries, 2);
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+});
+
+test("successful HTTP with invalid dataset shapes fails health while valid access with comparison exceptions does not", async () => {
+  const result = await auditSiteConnection({ site: { key: "ecbmw" }, itemIds: ["100", "101"],
+    supplier: { async getAccessToken() { return "SECRET"; }, async get() { return {}; } },
+    storefront: { async findProductsBySku() { return []; } }
+  });
+  assert.ok(result.canaries.every(sample => Object.values(sample.requests).every(request => request.status !== "failed")));
+  assert.equal(result.monitoring.endpointAccessStatus, "degraded");
+  assert.equal(connectionAuditExitCode({ status: "partially working", sites: [result, result] }), 1);
+  const verified = { monitoring: { endpointAccessStatus: "verified working" },
+    canaries: [{ comparison: { storefront: { priceVersusSupplierRetailReference: "above", availabilityAgrees: false } } }] };
+  assert.equal(connectionAuditExitCode({ status: "partially working", sites: [verified, verified] }), 0);
+  assert.equal(connectionAuditExitCode({ status: "failed", sites: [verified, verified] }), 1);
+  assert.equal(connectionAuditExitCode({ status: "partially working", sites: [verified] }), 1);
 });

@@ -13,6 +13,14 @@ const clean = value => typeof value === "string" ? value.replace(/<[^>]*>/gu, " 
 const positive = value => (typeof value === "number" || typeof value === "string" && /^\d+(?:\.\d+)?$/u.test(value)) && Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : null;
 const exactRecord = (response, id) => object(response?.data) && response.data.id === id && object(response.data.attributes) ? response.data : null;
 
+// A successful HTTP response is not a successful health check when its data
+// cannot be verified. Price/stock differences remain review exceptions: they
+// do not turn otherwise valid endpoint access into an authentication failure.
+export function connectionAuditExitCode(report) {
+  return report?.status === "failed" || !Array.isArray(report?.sites) || report.sites.length !== 2 ||
+    report.sites.some(site => site.monitoring?.endpointAccessStatus !== "verified working") ? 1 : 0;
+}
+
 function retailReference(record) {
   const attrs = record?.attributes;
   if (!object(attrs) || typeof attrs.has_map !== "boolean" || !Array.isArray(attrs.pricelists)) return null;
@@ -68,6 +76,8 @@ export function compareCanary({ item, pricing, inventory, content, fitment, prod
         ? Math.round(currentPrice * 100) === Math.round(targetPrice * 100) ? "equal" : currentPrice > targetPrice ? "above" : "below"
         : "unverified",
       availabilityAgrees: hasProduct && stock.known && publishedInStock !== null ? publishedInStock === (stock.quantity > 0) : null,
+      quantityAgrees: hasProduct && stock.known && product.stock?.trackInventory === true &&
+        Number.isSafeInteger(product.stock.quantity) && product.stock.quantity >= 0 ? product.stock.quantity === stock.quantity : null,
       supplierAvailabilityIsLocalStock: false,
       hasImages: hasProduct && (product.media?.items?.length ?? 0) > 0,
       hasDescription: hasProduct && clean(product.description).length > 0,

@@ -3,7 +3,7 @@ import { SITES } from "../src/config/sites.js";
 import { requiredEnv } from "../src/lib/env.js";
 import { Turn14Client } from "../src/turn14/client.js";
 import { WixCommerceClient } from "../src/wix/commerce.js";
-import { auditSiteConnection } from "../src/sync/connectionAudit.js";
+import { auditSiteConnection, connectionAuditExitCode } from "../src/sync/connectionAudit.js";
 
 // No arguments or write controls. Exact bounded GETs plus Wix read-only query.
 if (process.argv.length > 2) throw new Error("Connection audit accepts no arguments");
@@ -38,7 +38,7 @@ try {
     lines.push("", `Next nominal diagnostic run: ${report.schedule.nextNominalRun}.`, "", "Each sample compares the exact managed product against current supplier data. Vehicle IDs do not establish decoded fitment. See Summary.json for price-reference and availability comparisons, source access results and publication blockers.", "");
     await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
   }
-  if (report.status === "failed" || report.sites.some(site => site.canaries.some(sample => Object.values(sample.requests).some(request => request.status === "failed")))) process.exitCode = 1;
+  process.exitCode = connectionAuditExitCode(report);
 } catch (error) {
   report.status = "failed";
   report.failure = { reason: "connection-audit-failed", httpStatus: Number.isInteger(error?.status) ? error.status : null };
