@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { auditSiteConnection, compareCanary, connectionAuditExitCode } from "../src/sync/connectionAudit.js";
+import { auditSiteConnection, compareCanary, connectionAuditExitCode, comparisonExceptionCounts, comparisonSummaryTable } from "../src/sync/connectionAudit.js";
 
 const itemId = "100";
 const fixture = () => ({ itemId,
@@ -107,10 +107,29 @@ test("successful HTTP with invalid dataset shapes fails health while valid acces
   });
   assert.ok(result.canaries.every(sample => Object.values(sample.requests).every(request => request.status !== "failed")));
   assert.equal(result.monitoring.endpointAccessStatus, "degraded");
+  assert.deepEqual(result.monitoring.comparisonExceptions, { priceReferenceMismatch: 0, stockQuantityMismatch: 0,
+    availabilityStateMismatch: 0, unknownPriceReference: 2, unknownStockQuantity: 2, unknownAvailabilityState: 2 });
   assert.equal(connectionAuditExitCode({ status: "partially working", sites: [result, result] }), 1);
   const verified = { monitoring: { endpointAccessStatus: "verified working" },
     canaries: [{ comparison: { storefront: { priceVersusSupplierRetailReference: "above", availabilityAgrees: false } } }] };
   assert.equal(connectionAuditExitCode({ status: "partially working", sites: [verified, verified] }), 0);
   assert.equal(connectionAuditExitCode({ status: "failed", sites: [verified, verified] }), 1);
   assert.equal(connectionAuditExitCode({ status: "partially working", sites: [verified] }), 1);
+});
+
+test("monitoring counts mismatches separately from unknown comparisons and renders only aggregate exceptions", () => {
+  const canaries = [
+    { comparison: { storefront: { priceVersusSupplierRetailReference: "above", quantityAgrees: false, availabilityAgrees: true } } },
+    { comparison: { storefront: { priceVersusSupplierRetailReference: "below", quantityAgrees: true, availabilityAgrees: false } } },
+    { comparison: { storefront: { priceVersusSupplierRetailReference: "equal", quantityAgrees: false, availabilityAgrees: false } } },
+    { comparison: { storefront: { priceVersusSupplierRetailReference: "unverified", quantityAgrees: null, availabilityAgrees: null } } },
+    {}
+  ];
+  const counts = comparisonExceptionCounts(canaries);
+  assert.deepEqual(counts, { priceReferenceMismatch: 2, stockQuantityMismatch: 2, availabilityStateMismatch: 2,
+    unknownPriceReference: 2, unknownStockQuantity: 2, unknownAvailabilityState: 2 });
+  const text = comparisonSummaryTable([{ site: "eastcoastsupra", monitoring: { comparisonExceptions: counts } }]);
+  assert.match(text, /Stock quantity mismatch \/ unknown/);
+  assert.match(text, /\| eastcoastsupra \| 2 \/ 2 \| 2 \/ 2 \| 2 \/ 2 \|/);
+  assert.doesNotMatch(text, /above|below|quantityAgrees|PRIVATE|T14-|price:|quantity:/);
 });

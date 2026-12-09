@@ -3,7 +3,7 @@ import { SITES } from "../src/config/sites.js";
 import { requiredEnv } from "../src/lib/env.js";
 import { Turn14Client } from "../src/turn14/client.js";
 import { WixCommerceClient } from "../src/wix/commerce.js";
-import { auditSiteConnection, connectionAuditExitCode } from "../src/sync/connectionAudit.js";
+import { auditSiteConnection, connectionAuditExitCode, comparisonSummaryTable } from "../src/sync/connectionAudit.js";
 
 // No arguments or write controls. Exact bounded GETs plus Wix read-only query.
 if (process.argv.length > 2) throw new Error("Connection audit accepts no arguments");
@@ -35,6 +35,7 @@ try {
     const lines = ["## ECI production connection audit", "", `Checked: ${report.completedAt}. Read-only; imported 0, updated 0.`, "",
       "| Store | ECI status | Endpoint access | Last successful endpoint check | Failed requests |", "| --- | --- | --- | --- | --- |"];
     for (const site of report.sites) lines.push(`| ${site.site} | ${site.status} | ${site.monitoring.endpointAccessStatus} | ${site.monitoring.lastSuccessfulEndpointCheckAt ?? "unverified"} | ${site.monitoring.failedRequests} |`);
+    lines.push("", comparisonSummaryTable(report.sites), "", "Comparison exceptions describe storefront differences or missing evidence. They do not change the endpoint access result, and this read-only check does not resolve synchronization gaps.");
     lines.push("", `Next nominal diagnostic run: ${report.schedule.nextNominalRun}.`, "", "Each sample compares the exact managed product against current supplier data. Vehicle IDs do not establish decoded fitment. See Summary.json for price-reference and availability comparisons, source access results and publication blockers.", "");
     await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
   }

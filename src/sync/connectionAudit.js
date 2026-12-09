@@ -21,6 +21,28 @@ export function connectionAuditExitCode(report) {
     report.sites.some(site => site.monitoring?.endpointAccessStatus !== "verified working") ? 1 : 0;
 }
 
+export function comparisonExceptionCounts(canaries) {
+  const rows = canaries.map(sample => sample.comparison?.storefront);
+  return {
+    priceReferenceMismatch: rows.filter(row => ["above", "below"].includes(row?.priceVersusSupplierRetailReference)).length,
+    stockQuantityMismatch: rows.filter(row => row?.quantityAgrees === false).length,
+    availabilityStateMismatch: rows.filter(row => row?.availabilityAgrees === false).length,
+    unknownPriceReference: rows.filter(row => !["equal", "above", "below"].includes(row?.priceVersusSupplierRetailReference)).length,
+    unknownStockQuantity: rows.filter(row => typeof row?.quantityAgrees !== "boolean").length,
+    unknownAvailabilityState: rows.filter(row => typeof row?.availabilityAgrees !== "boolean").length
+  };
+}
+
+export function comparisonSummaryTable(sites) {
+  const lines = ["| Store | Price reference mismatch / unknown | Stock quantity mismatch / unknown | Availability state mismatch / unknown |",
+    "| --- | --- | --- | --- |"];
+  for (const site of sites) {
+    const counts = site.monitoring.comparisonExceptions;
+    lines.push(`| ${site.site} | ${counts.priceReferenceMismatch} / ${counts.unknownPriceReference} | ${counts.stockQuantityMismatch} / ${counts.unknownStockQuantity} | ${counts.availabilityStateMismatch} / ${counts.unknownAvailabilityState} |`);
+  }
+  return lines.join("\n");
+}
+
 function retailReference(record) {
   const attrs = record?.attributes;
   if (!object(attrs) || typeof attrs.has_map !== "boolean" || !Array.isArray(attrs.pricelists)) return null;
@@ -133,6 +155,7 @@ export async function auditSiteConnection({ site, supplier, storefront, itemIds 
     synchronizationEvidence: "See the separate CommerceCatalog run; this audit performs no writes.",
     dataObservedAt: result.completedAt, sampleCount: result.canaries.length,
     productsImported: 0, productsUpdated: 0,
+    comparisonExceptions: comparisonExceptionCounts(result.canaries),
     failedRequests: result.canaries.reduce((sum, sample) => sum + Object.values(sample.requests).filter(request => request.status === "failed").length, 0) };
   await checkpoint(result);
   return result;
