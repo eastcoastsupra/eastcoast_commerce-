@@ -163,3 +163,13 @@ test('enabled Actions admission rejects a missing receipt pin or legacy null-ove
  await t.test('missing pin',async t=>{const f=await fixture(t);f.hostConfig.activation.initialHistoricalDebtSha256=null;await rejects(f.create(),'BUDGET_ACTIONS_FACTORY_INVALID');assert.equal(f.sdkCalls.length,0);});
  await t.test('null overlay',async t=>{const f=await fixture(t),legacy=createAnchoredBudgetState(f.initial.ledger,f.policy);f.setState(legacy);f.hostConfig.activation.initialAnchoredStateSha256=legacy.sha256;await rejects(f.create(),'BUDGET_ACTIONS_INITIAL_DEBT_REQUIRED');assert.equal(f.sdkCalls.length,0);});
 });
+
+test('a positively proved post-cutover skipped producer cannot strand first genesis, while a caller phase flag proves nothing',async t=>{
+ for(const skipped of [true,false])await t.test(skipped?'actual skipped providers':'untrusted phase field',async t=>{
+  const f=await fixture(t);f.run.created_at=new Date(NOW).toISOString();f.finishRun('success');const h=f.headerFor(f.run);
+  Object.assign(h.jobs.jobs[0],{status:'completed',conclusion:'success'});h.accountingPhase='provider-not-started';
+  if(skipped)h.jobs.jobs[0].steps.at(-1).conclusion='skipped';f.headers.set(String(f.run.id),h);f.advance(6000);f.nextRun();const s=await f.create();
+  if(skipped){const r=await s.reserve(2);assert.equal(r.reservation.owner.runId,'1001');assert.equal(f.state().ledger.reservations.length,1);}
+  else{await assert.rejects(s.reserve(2),{code:'BUDGET_ACTIONS_PRODUCER_ACCOUNTING_MISSING'});assert.equal(f.state().ledger.reservations.length,0);assert.equal(f.sdkCalls.length,0);}
+ });
+});

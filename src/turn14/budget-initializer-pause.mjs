@@ -4,7 +4,7 @@ import {join,resolve} from 'node:path';
 import {budgetBootstrapPauseEvidence,validateBudgetHostConfig} from './budget-ledger-store.mjs';
 import {budgetDigest,budgetPolicySha256,validateBudgetPolicy} from './budget-ledger-core.mjs';
 import {validateGithubRateProof} from './budget-github-rate.mjs';
-import {verifyActionsBudgetProducerHeader} from './budget-actions-store.mjs';
+import {verifyActionsBudgetProducerHeader,budgetWorkflowStepSections} from './budget-actions-store.mjs';
 
 const SCOPE=Object.freeze({offroad:'eastcoastsupra/East-Coast-Offroad',commerce:'eastcoastsupra/eastcoast_commerce-'});
 const FILE='github-control-pause.json',PURPOSE='known-repository-github-initializer-pause';
@@ -55,7 +55,7 @@ export function validateBudgetInitializerPause(input,{header,policy:inputPolicy,
  const verified=verifyActionsBudgetProducerHeader(header,{profile,policy,config,owner:record.owner}),r=verified.run,d=verified.definition,j=verified.jobs.jobs[0],p=record.provenance;
  if(r.status!=='completed'||!['success','failure','cancelled','timed_out'].includes(r.conclusion)||!Number.isFinite(stamp(r.updated_at))||stamp(r.updated_at)<stamp(r.created_at)||!Number.isSafeInteger(j.id)||j.id<1||j.status!=='completed'||j.conclusion!==r.conclusion||p.workflowPath!==r.path||p.workflowName!==d.name||!(now instanceof Date)||!Number.isFinite(now.getTime()))fail('BUDGET_INITIALIZER_PAUSE_TERMINAL_INVALID');
  const workflow=Buffer.from(verified.workflowSource.content.replace(/\s/gu,''),'base64').toString('utf8'),entry=Object.keys(verified.entrySources)[0];
- const section=workflow.split(/(?=^      - )/mu).slice(1).filter(s=>s.includes(entry));
+ const section=budgetWorkflowStepSections(workflow).filter(s=>s.includes(entry));
  const name=section.length===1?/^      - name: ([^\n]+)$/mu.exec(section[0])?.[1].trim():null,providers=j.steps.filter(s=>s.name===name),provider=providers[0];
  if(!name||providers.length!==1||provider.status!=='completed'||!['success','failure','cancelled','timed_out'].includes(provider.conclusion)||!Number.isFinite(stamp(provider.started_at))||!Number.isFinite(stamp(provider.completed_at))||stamp(provider.completed_at)<stamp(provider.started_at))fail('BUDGET_INITIALIZER_PAUSE_PROVIDER_INVALID');
  const uploads=j.steps.filter(s=>s.name==='Retain immutable GitHub initializer pause evidence'),upload=uploads[0];

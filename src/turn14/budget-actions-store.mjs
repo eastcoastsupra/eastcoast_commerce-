@@ -20,6 +20,16 @@ const clone=v=>structuredClone(v),same=(a,b)=>budgetDigest(a)===budgetDigest(b);
 const freeze=v=>{if(v&&typeof v==='object'){Object.values(v).forEach(freeze);Object.freeze(v);}return v;};
 const defaultFail=(code,details={})=>{throw Object.assign(new Error(code),{code,...details});};
 const rawSha=bytes=>createHash('sha256').update(bytes).digest('hex');
+/** Only the single literal job's steps are executable provider sections.
+ * Trigger branch/path lists use the same indentation and are not job steps. */
+export function budgetWorkflowStepSections(workflow){
+  if(typeof workflow!=='string'||Buffer.byteLength(workflow)>1000000)defaultFail('BUDGET_ACTIONS_WORKFLOW_STEP_INVALID');
+  const markers=[...workflow.matchAll(/^    steps:[ \t]*\r?$/gmu)];
+  if(markers.length!==1)defaultFail('BUDGET_ACTIONS_WORKFLOW_STEP_INVALID');
+  const tail=workflow.slice(markers[0].index+markers[0][0].length),next=/^ {0,4}[^\s#]/mu.exec(tail),body=next?tail.slice(0,next.index):tail;
+  const sections=body.split(/(?=^      - )/mu).slice(1);
+  if(!sections.length)defaultFail('BUDGET_ACTIONS_WORKFLOW_STEP_INVALID');return sections;
+}
 const stateKindFile=Object.freeze({genesis:'anchor.json',intent:'intent.json',grant:'grant.json',checkpoint:'checkpoint.json'});
 const sourceBytes=(file,fail)=>{
   if(file?.type!=='file'||file.encoding!=='base64'||!sha(file.sha)||!integer(file.size)||file.size<1||file.size>2000000||typeof file.content!=='string')fail('BUDGET_ACTIONS_SOURCE_FILE_INVALID');
@@ -67,6 +77,7 @@ function validateHistory(input,paths,fail){
  * The outer factory obtains these fixed-path GitHub responses and compiled
  * expected hashes, and only it can register the resulting opaque store. */
 export function verifyActionsBudgetProducerHeader(header,{profile,policy,config,owner=null,allowPending=false,fail=defaultFail}={}){
+  const verified=extra=>{const value=clone(header);delete value.accountingPhase;delete value.providerNames;return freeze({...value,...extra});};
   const repository=PROFILES[profile],paths=ACTIONS_BUDGET_PROVIDER_WORKFLOWS[profile]?.map(p=>`.github/workflows/${p}`),r=header?.run,d=header?.definition;
   if(!repository||!r||!id(String(r.id))||r.repository?.full_name!==repository||r.head_branch!=='main'||r.run_attempt!==1||!paths.includes(r.path)||!sha(r.head_sha)||
     !['workflow_dispatch','schedule','push'].includes(r.event)||!Number.isSafeInteger(r.run_number)||r.run_number<1||!Number.isFinite(Date.parse(r.created_at))||
@@ -95,7 +106,7 @@ export function verifyActionsBudgetProducerHeader(header,{profile,policy,config,
     const initialize=profile==='offroad'?'initializeOffroadBudget':'initializeCommerceBudgetHost';
     if(!entry.split(/\r?\n/u).some(line=>line.startsWith(`import { ${initialize}`))||!entry.includes(`await ${initialize}(`))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');}
   const workflow=new TextDecoder('utf-8',{fatal:true}).decode(criticalBytes(header.workflowSource,r.path,header.workflowExpectedSha256,'BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID'));
-  const sections=workflow.split(/(?=^      - )/mu).slice(1),named=section=>/^      - name: ([^\n]+)$/mu.exec(section)?.[1].trim();
+  const sections=budgetWorkflowStepSections(workflow),named=section=>/^      - name: ([^\n]+)$/mu.exec(section)?.[1].trim();
   const sdk=sections.filter(s=>named(s)==='Prepare immutable physical budget artifact runtime');
   if(sdk.length!==1||!sdk[0].includes('@actions/artifact@2.3.2'))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');
   const validation=sections.filter(s=>/\bnpm run validate\b/u.test(s));
@@ -105,7 +116,7 @@ export function verifyActionsBudgetProducerHeader(header,{profile,policy,config,
     if(providers.length!==1||!named(providers[0])||!providers[0].includes('actions/github-script@v7')||sections.indexOf(providers[0])<=sections.indexOf(sdk[0]))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');
     providerNames.push(named(providers[0]));}
   const jobs=header.jobs;
-  if(allowPending&&['queued','pending','waiting','requested'].includes(r.status)&&r.conclusion===null&&jobs?.total_count===0&&Array.isArray(jobs.jobs)&&jobs.jobs.length===0)return freeze({...clone(header),providerNames});
+  if(allowPending&&['queued','pending','waiting','requested'].includes(r.status)&&r.conclusion===null&&jobs?.total_count===0&&Array.isArray(jobs.jobs)&&jobs.jobs.length===0)return verified({providerNames});
   if(jobs?.total_count!==1||jobs.jobs?.length!==1)fail('BUDGET_ACTIONS_JOBS_INVALID');
   const job=jobs.jobs[0];if(job.run_id!==r.id||job.run_attempt!==1||job.head_sha!==r.head_sha||!Array.isArray(job.steps)||new Set(job.steps.map(s=>s.number)).size!==job.steps.length)fail('BUDGET_ACTIONS_JOBS_INVALID');
   const sourceStepNames=sections.map(section=>{
@@ -123,16 +134,16 @@ export function verifyActionsBudgetProducerHeader(header,{profile,policy,config,
     if(cleaning)fail('BUDGET_ACTIONS_JOBS_INVALID');const next=sourceStepNames.indexOf(step.name,stepCursor+1);if(next<0)fail('BUDGET_ACTIONS_JOBS_INVALID');stepCursor=next;
   }
   if(allowPending&&r.status==='completed'&&job.status==='completed'){
-    if(job.conclusion==='skipped'&&job.steps.length===0)return freeze({...clone(header),accountingPhase:'provider-not-started'});
+    if(job.conclusion==='skipped'&&job.steps.length===0)return verified({accountingPhase:'provider-not-started'});
     const ordered=['Set up job','Run actions/checkout@v4','Run actions/setup-node@v4',validationName,'Prepare immutable physical budget artifact runtime',...new Set(providerNames)];
     let n=0;const complete=ordered.every(name=>{const rows=job.steps.filter(s=>s.name===name);if(rows.length!==1||rows[0].status!=='completed'||!['success','failure','cancelled','skipped'].includes(rows[0].conclusion)||!Number.isSafeInteger(rows[0].number)||rows[0].number<=n)return false;n=rows[0].number;return true;});
-    if(complete&&providerNames.every(name=>job.steps.find(s=>s.name===name).conclusion==='skipped'))return freeze({...clone(header),accountingPhase:'provider-not-started'});
+    if(complete&&providerNames.every(name=>job.steps.find(s=>s.name===name).conclusion==='skipped'))return verified({accountingPhase:'provider-not-started'});
   }
   const setup=['Set up job','Run actions/checkout@v4','Run actions/setup-node@v4',validationName,'Prepare immutable physical budget artifact runtime'];let previous=0;
   for(const name of setup){const found=job.steps.filter(s=>s.name===name);if(found.length!==1||found[0].conclusion!=='success'||found[0].status!=='completed'||!Number.isSafeInteger(found[0].number)||found[0].number<=previous)fail('BUDGET_ACTIONS_JOBS_INVALID');previous=found[0].number;}
   for(const name of [...new Set(providerNames)]){const found=job.steps.filter(s=>s.name===name);if(found.length!==1||found[0].number<=previous||!['in_progress','completed'].includes(found[0].status)||found[0].conclusion==='skipped')fail('BUDGET_ACTIONS_JOBS_INVALID');previous=found[0].number;}
   if(entries.length>1)fail('BUDGET_ACTIONS_MULTI_PROCESS_NOT_ADMITTED');
-  return freeze(clone(header));
+  return verified();
 }
 
 const sealed=value=>{const result=clone(value);delete result.sha256;return{...result,sha256:budgetDigest(result)};};
@@ -322,6 +333,7 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
       }
       for(const a of owned)records.push(await readArtifact(a));
       if(h.accountingPhase==='provider-not-started'&&owned.length)fail('BUDGET_ACTIONS_SKIPPED_PRODUCER_HAS_ARTIFACTS');
+      if(h.accountingPhase==='provider-not-started')zeroProviderRuns.add(String(r.id));
       if(initializerPause?.classification==='zero-provider-before-initializer'){
         // This is a whole-run zero proof only if no process in that run ever
         // reached an INTENT, GRANT or accounting checkpoint. A genuine zero
