@@ -1,3 +1,4 @@
+import { isCommerceBudgetAdmissionStop } from "../turn14/physical-budget.js";
 import { normalizeItemAvailability } from "../turn14/availability.js";
 import { normalizeItemContent, normalizeItemFitment } from "../turn14/content.js";
 
@@ -116,7 +117,10 @@ export async function auditSiteConnection({ site, supplier, storefront, itemIds 
     productionApi: "https://api.turn14.com", authentication: "unverified", canaries: [],
     blockers: ["authoritative-vehicle-mapping-required", "brand-resale-and-image-rights-authorization-required", "commercial-shipping-fee-and-margin-rules-incomplete", "ongoing-wix-inventory-sync-not-implemented"] };
   try { await supplier.getAccessToken(); result.authentication = "verified working"; }
-  catch (error) { result.authentication = "failed"; result.authenticationHttpStatus = safeStatus(error); }
+  catch (error) {
+    if (isCommerceBudgetAdmissionStop(error)) throw error;
+    result.authentication = "failed"; result.authenticationHttpStatus = safeStatus(error);
+  }
   for (const [index, itemId] of itemIds.entries()) {
     const responses = {};
     const sourceReadAt = [];
@@ -134,7 +138,10 @@ export async function auditSiteConnection({ site, supplier, storefront, itemIds 
         if (["item", "pricing", "inventory"].includes(kind)) sourceReadAt.push(now());
         sample.requests[kind] = { status: "verified working" };
       }
-      catch (error) { sample.requests[kind] = { status: "failed", httpStatus: safeStatus(error) }; }
+      catch (error) {
+        if (isCommerceBudgetAdmissionStop(error)) throw error;
+        sample.requests[kind] = { status: "failed", httpStatus: safeStatus(error) };
+      }
     }
     let product;
     try {

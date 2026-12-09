@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "purpose": "known-repository-turn14-budget-policy",
+  "enabled": false,
+  "allocationId": "eastcoast-known-repositories-v1",
+  "vendorEvidence": {
+    "reference": "turn14-api-support-ticket-4961958-2026-11-11",
+    "sha256": "25650f3d5dfea093fbabf905665cabf9b20a5d57c65a74f718a65db2eae89c85",
+    "statementDate": "2026-11-11",
+    "accountLabel": "East Coast Supra",
+    "limits": {
+      "getPerSecond": 5,
+      "postPerSecond": 2,
+      "getPerHour": 5000,
+      "getPerDay": 30000
+    }
+  },
+  "profiles": {
+    "offroad": {
+      "repository": "eastcoastsupra/East-Coast-Offroad",
+      "hour": 2800,
+      "day": 18000,
+      "discoveryReserve": {
+        "hour": 200,
+        "day": 400
+      }
+    },
+    "commerce": {
+      "repository": "eastcoastsupra/eastcoast_commerce-",
+      "hour": 1500,
+      "day": 8000,
+      "discoveryReserve": {
+        "hour": 0,
+        "day": 0
+      }
+    }
+  },
+  "maxChunkStarts": 200,
+  "maxGrantDurationMs": 480000,
+  "maxClockIntervalMs": 5000,
+  "clockSafetyMs": 5000
+}

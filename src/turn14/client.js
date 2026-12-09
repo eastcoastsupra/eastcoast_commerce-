@@ -1,5 +1,6 @@
 import { requestJson } from "../lib/http.js";
 import { supplierRequestLane } from "./request-lane.js";
+import { startSupplierPhysicalAttempt, validatePhysicalBudgetSession } from "./physical-budget.js";
 
 export class Turn14Client {
   constructor({ clientId, clientSecret, baseUrl, httpRuntime }) {
@@ -8,11 +9,9 @@ export class Turn14Client {
     this.baseUrl = baseUrl.replace(/\/$/u, "");
     const fetcher = httpRuntime?.fetcher ?? globalThis.fetch;
     const lane = fetcher === globalThis.fetch ? supplierRequestLane : httpRuntime?.requestLane ?? supplierRequestLane;
+    const budgetSession = validatePhysicalBudgetSession(httpRuntime?.budgetSession ?? null);
     this.httpRuntime = { ...httpRuntime,
-      startAttempt: async start => {
-        do { await lane.wait(); } while (!lane.tryStart());
-        return start();
-      },
+      startAttempt: (start, request) => startSupplierPhysicalAttempt({ lane, budgetSession }, request, start),
       // Redirects would issue unpaced hidden HTTP requests.
       fetcher: (url, options) => fetcher(url, { ...options, redirect: "error" })
     };

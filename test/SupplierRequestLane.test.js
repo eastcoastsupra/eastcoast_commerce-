@@ -73,7 +73,8 @@ test('waiting for admission does not consume the HTTP timeout before the network
 test('unauthenticated supplier documentation probes also claim the shared lane without redirects', async () => {
   for (const script of ['DiscoverTurn14.mjs', 'DiscoverContracts.mjs']) {
     const source = await readFile(new URL('../scripts/' + script, import.meta.url), 'utf8');
-    assert.match(source, /do \{ await supplierRequestLane\.wait\(\); \} while \(!supplierRequestLane\.tryStart\(\)\);\s*const response = await fetch/u);
+    assert.match(source, /startSupplierPhysicalAttempt\(\{ lane: supplierRequestLane, budgetSession \},\s*\{ method: "GET", url \}, \(\) => fetch/u);
+    assert.match(source, /initializeCommerceBudgetHost\(\)/u);
     assert.match(source, /redirect: "manual"/u);
   }
 });

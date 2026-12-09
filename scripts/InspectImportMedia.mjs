@@ -1,14 +1,16 @@
 import { Turn14Client } from "../src/turn14/client.js";
+import { initializeCommerceBudgetHost } from "../src/turn14/commerce-budget-host.js";
 import { requiredEnv } from "../src/lib/env.js";
 import { normalizeItemContent } from "../src/turn14/content.js";
 
 // Single read-only supplier probe. Only fixed counters leave this process.
 // No source text, media URLs, identifiers, prices, raw responses or errors.
+const budgetSession = await initializeCommerceBudgetHost();
 const client = new Turn14Client({
   clientId: requiredEnv("TURN14_CLIENT_ID"),
   clientSecret: requiredEnv("TURN14_CLIENT_SECRET"),
   baseUrl: "https://api.turn14.com",
-  httpRuntime: { retries: 1, timeoutMs: 30000 }
+  httpRuntime: { budgetSession, retries: 1, timeoutMs: 30000 }
 });
 const item = { itemId: "21466" };
 const report = {

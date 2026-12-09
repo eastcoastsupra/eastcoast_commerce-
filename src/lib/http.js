@@ -69,7 +69,7 @@ export async function requestJson(url, options = {}, runtime = {}) {
         return (runtime.fetcher ?? globalThis.fetch)(url, { ...options, signal: controller.signal });
       };
       // Admission waits consume neither the HTTP timeout nor a retry attempt.
-      const response = await (runtime.startAttempt ? runtime.startAttempt(start) : start());
+      const response = await (runtime.startAttempt ? runtime.startAttempt(start, { method: options.method ?? "GET", url }) : start());
       const body = await readResponseBody(response);
       if (response.ok) return body;
       if (attempt < retries && shouldRetry(response.status)) {

@@ -1,3 +1,4 @@
+import { isCommerceBudgetAdmissionStop } from "./physical-budget.js";
 const unknown = (reason) => ({ known: false, quantity: null, reason });
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const identifier = (value) => typeof value === "string" && value.length > 0 && value.trim() === value;
@@ -62,6 +63,7 @@ export async function readItemAvailability(client, item) {
     const response = await client.get(`/v1/inventory/${encodeURIComponent(eligibility.itemId)}`);
     return normalizeItemAvailability(response, item);
   } catch (error) {
+    if (isCommerceBudgetAdmissionStop(error)) throw error;
     // Do not attach or log supplier error bodies, credentials, or account data.
     return unknown(error?.status === 401 || error?.status === 403 ? "inventory-unauthorized" : "inventory-request-failed");
   }

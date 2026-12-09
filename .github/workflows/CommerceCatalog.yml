@@ -7,11 +7,17 @@ on:
     paths:
       - .github/workflows/CommerceCatalog.yml
   workflow_dispatch:
+    inputs:
+      catalog_source_run_id:
+        description: Optional exact successful identity checkpoint source; automatic discovery is the default
+        type: string
+        default: ''
   schedule:
     - cron: '37 */6 * * *'
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: eastcoast-commerce-writes
@@ -29,10 +35,20 @@ jobs:
       - run: npm run validate
       - name: Check all supplier prices and prepare verified catalog imports
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COMMERCE_CATALOG_SOURCE_RUN_ID: ${{ inputs.catalog_source_run_id }}
           TURN14_CLIENT_ID: ${{ secrets.TURN14_CLIENT_ID }}
           TURN14_CLIENT_SECRET: ${{ secrets.TURN14_CLIENT_SECRET }}
           WIX_API_KEY: ${{ secrets.WIX_API_KEY }}
         run: node scripts/SyncCommerce.mjs --apply --max-updates 1500 --max-creates 0
+      - name: Retain resumable supplier identity checkpoint
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: commerce-catalog-checkpoint-${{ github.run_id }}
+          path: reports/catalog-checkpoint/
+          retention-days: 90
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,3 +1,4 @@
+import { isCommerceBudgetAdmissionStop } from "./physical-budget.js";
 import { roundCurrency } from "../lib/normalize.js";
 
 const SITES = ["eastcoastsupra", "ecbmw"];
@@ -145,7 +146,10 @@ export async function fetchCommerceCatalog(client, {
     if (lastRequestAt !== null) await runtime.sleep(Math.max(0, minRequestIntervalMs - (runtime.now() - lastRequestAt)));
     lastRequestAt = runtime.now();
     summary.requests += 1;
-    try { return await client.get(path); } catch (error) { throw safeError(error, "request-failed"); }
+    try { return await client.get(path); } catch (error) {
+      if (isCommerceBudgetAdmissionStop(error)) throw error;
+      throw safeError(error, "request-failed");
+    }
   }
   async function pages(kind, brandId, consume) {
     let totalPages = 1;
@@ -164,21 +168,8 @@ export async function fetchCommerceCatalog(client, {
   }
 
   const response = await read("/v1/brands");
-  if (!Array.isArray(response?.data)) throw new CatalogReadError("brand-data-not-array");
-  if (Number(response?.meta?.total_pages ?? 1) !== 1) throw new CatalogReadError("brand-pagination-invalid");
-  const allBrands = response.data.map((brand) => ({ id: String(brand?.id ?? ""), name: string(brand?.attributes?.name) }));
-  if (allBrands.some((brand) => !brand.id)) throw new CatalogReadError("brand-id-missing");
-  if (allBrands.some((brand) => !brand.name.trim())) throw new CatalogReadError("brand-name-missing");
-  if (new Set(allBrands.map((brand) => brand.id)).size !== allBrands.length) throw new CatalogReadError("brand-id-duplicate");
+  const { allBrands, brands } = normalizeCommerceBrands(response, brandNames);
   summary.brandsTotal = allBrands.length;
-  let brands = allBrands;
-  if (brandNames !== undefined) {
-    const requested = new Set(brandNames.map(exact));
-    if (requested.has("") || [...requested].some((name) => allBrands.filter((brand) => exact(brand.name) === name).length !== 1)) {
-      throw new Error("Each requested brand must resolve to exactly one exact brand name.");
-    }
-    brands = allBrands.filter((brand) => requested.has(exact(brand.name)));
-  }
   summary.brandsSelected = brands.length;
   const items = [];
   for (const brand of brands) {
@@ -236,6 +227,7 @@ export async function fetchCommerceCatalog(client, {
         }
       }
     } catch (error) {
+      if (isCommerceBudgetAdmissionStop(error)) throw error;
       failure = safeError(error);
       if (failure.status === 401 || failure.status === 403) throw failure;
     }
@@ -260,3 +252,23 @@ export async function fetchCommerceCatalog(client, {
   }
   return { items, summary };
 }
+
+export function normalizeCommerceBrands(response, brandNames) {
+  if (!Array.isArray(response?.data)) throw new CatalogReadError("brand-data-not-array");
+  if (Number(response?.meta?.total_pages ?? 1) !== 1) throw new CatalogReadError("brand-pagination-invalid");
+  const allBrands = response.data.map((brand) => ({ id: String(brand?.id ?? ""), name: string(brand?.attributes?.name) }));
+  if (allBrands.some((brand) => !brand.id)) throw new CatalogReadError("brand-id-missing");
+  if (allBrands.some((brand) => !brand.name.trim())) throw new CatalogReadError("brand-name-missing");
+  if (new Set(allBrands.map((brand) => brand.id)).size !== allBrands.length) throw new CatalogReadError("brand-id-duplicate");
+  let brands = allBrands;
+  if (brandNames !== undefined) {
+    const requested = new Set(brandNames.map(exact));
+    if (requested.has("") || [...requested].some((name) => allBrands.filter((brand) => exact(brand.name) === name).length !== 1)) {
+      throw new Error("Each requested brand must resolve to exactly one exact brand name.");
+    }
+    brands = allBrands.filter((brand) => requested.has(exact(brand.name)));
+  }
+  return { allBrands, brands };
+}
+
+export { selectItem as selectCommerceItem, retailPrices as commerceRetailPrices };

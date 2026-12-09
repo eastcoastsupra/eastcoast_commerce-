@@ -2,6 +2,7 @@
 import { loadDotEnv, requiredEnv, optionalEnv, integerEnv } from "./lib/env.js";
 import { selectSites } from "./config/sites.js";
 import { Turn14Client } from "./turn14/client.js";
+import { initializeCommerceBudgetHost } from "./turn14/commerce-budget-host.js";
 import { fetchBrandCatalog } from "./turn14/catalog.js";
 import { runPricingSync } from "./sync/run.js";
 
@@ -129,6 +130,7 @@ async function main() {
     return;
   }
 
+  const budgetSession = await initializeCommerceBudgetHost();
   const httpRuntime = {
     timeoutMs: integerEnv("HTTP_TIMEOUT_MS", 30000, { min: 1000, max: 300000 }),
     retries: integerEnv("HTTP_RETRIES", 3, { min: 0, max: 10 }),
@@ -141,7 +143,7 @@ async function main() {
     clientId: requiredEnv("TURN14_CLIENT_ID"),
     clientSecret: requiredEnv("TURN14_CLIENT_SECRET"),
     baseUrl: optionalEnv("TURN14_BASE_URL", "https://api.turn14.com"),
-    httpRuntime
+    httpRuntime: { ...httpRuntime, budgetSession }
   });
 
   const catalog = await fetchBrandCatalog(turn14, options.brand, concurrency);

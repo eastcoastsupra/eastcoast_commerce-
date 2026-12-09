@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "enabled": false,
+  "mode": "existing-prices-only",
+  "repository": "eastcoastsupra/eastcoast_commerce-",
+  "maxSourceAgeHours": 24,
+  "maxPagesPerBrand": 1000,
+  "maxCheckpointBytes": 80000000
+}

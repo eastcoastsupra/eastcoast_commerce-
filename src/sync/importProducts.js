@@ -1,3 +1,4 @@
+import { isCommerceBudgetAdmissionStop } from "../turn14/physical-budget.js";
 import { buildProductPayload } from "../wix/commerce.js";
 import { readItemAvailability } from "../turn14/availability.js";
 import { readItemContent } from "../turn14/content.js";
@@ -215,6 +216,7 @@ export async function importSiteProducts({ site, client, supplierClient, product
       await verifyNewProduct(client, createdId, { sku, price: decision.price, visible: true }, runtime);
       summary.verified += 1;
     } catch (error) {
+      if (isCommerceBudgetAdmissionStop(error)) throw error;
       summary.errors += 1;
       if (error?.status === 401) summary.http401Errors += 1;
       else if (error?.status === 403) summary.http403Errors += 1;

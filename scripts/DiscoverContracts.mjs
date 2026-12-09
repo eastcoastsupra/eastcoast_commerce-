@@ -1,15 +1,18 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { Turn14Client } from "../src/turn14/client.js";
 import { supplierRequestLane } from "../src/turn14/request-lane.js";
+import { initializeCommerceBudgetHost } from "../src/turn14/commerce-budget-host.js";
+import { startSupplierPhysicalAttempt, isCommerceBudgetAdmissionStop } from "../src/turn14/physical-budget.js";
 import { requiredEnv } from "../src/lib/env.js";
 
 // Bounded, read-only schema probes on the supplier host. No order, quote,
 // customer, or account endpoints are used. Unknown contracts never cause writes.
+const budgetSession = await initializeCommerceBudgetHost();
 const client = new Turn14Client({
   clientId: requiredEnv("TURN14_CLIENT_ID"),
   clientSecret: requiredEnv("TURN14_CLIENT_SECRET"),
   baseUrl: "https://api.turn14.com",
-  httpRuntime: { retries: 1, timeoutMs: 30000 }
+  httpRuntime: { budgetSession, retries: 1, timeoutMs: 30000 }
 });
 const itemId = "21466"; // Mishimoto MMRAD-SUP-93TX from the actual supplier feed.
 const paths = [
@@ -86,12 +89,12 @@ async function probePublicDocumentation(url) {
   // These are exactly two unauthenticated public GETs, never portal-session
   // reads. Do not add credentials, cookies, redirects, retries, or form values.
   try {
-    do { await supplierRequestLane.wait(); } while (!supplierRequestLane.tryStart());
-    const response = await fetch(url, {
+    const response = await startSupplierPhysicalAttempt({ lane: supplierRequestLane, budgetSession },
+      { method: "GET", url }, () => fetch(url, {
       method: "GET", redirect: "manual", credentials: "omit",
       headers: { accept: "text/html, application/json" },
       signal: AbortSignal.timeout(15000)
-    });
+    }));
     const contentType = (response.headers.get("content-type") ?? "").slice(0, 100);
     const location = documentationUrl(response.headers.get("location"), url);
     const links = location ? [{ source: "location", url: location }] : [];
@@ -131,7 +134,7 @@ async function probePublicDocumentation(url) {
       url, status: response.status, contentType, redirectObserved: response.status >= 300 && response.status < 400,
       links, bodyTruncated: truncated, recognizedPublicDocument, paragraphs
     };
-  } catch { return { url, status: null, links: [], recognizedPublicDocument: false, paragraphs: [] }; }
+  } catch (error) { if (isCommerceBudgetAdmissionStop(error)) throw error; return { url, status: null, links: [], recognizedPublicDocument: false, paragraphs: [] }; }
 }
 
 const results = [];
@@ -145,6 +148,7 @@ for (const path of paths) {
       totalPages: data?.meta?.total_pages
     });
   } catch (error) {
+    if (isCommerceBudgetAdmissionStop(error)) throw error;
     results.push({ path, status: Number.isInteger(error?.status) ? error.status : null });
     if ([401, 403].includes(error?.status)) break;
   }

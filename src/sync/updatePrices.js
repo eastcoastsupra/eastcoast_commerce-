@@ -33,6 +33,7 @@ function snapshot(product, variantId) {
 }
 
 function plan(item, state, site, now) {
+  if (item?.sourceEvidence?.itemIdentityFreshVerified === false) return { action: "hold", reason: "fresh-supplier-item-required" };
   if (item?.sourceEvidence?.pricingStatus !== "matched" ||
       !["valid", "has-map-not-true"].includes(item?.sourceEvidence?.mapStatus) ||
       (item.sourceEvidence.mapStatus === "valid" && !(typeof item.map === "number" && Number.isFinite(item.map) && item.map > 0)) ||

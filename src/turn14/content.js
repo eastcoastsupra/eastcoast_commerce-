@@ -1,3 +1,4 @@
+import { isCommerceBudgetAdmissionStop } from "./physical-budget.js";
 const API_ORIGIN = "https://api.turn14.com";
 const IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff"]);
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -99,6 +100,7 @@ export async function readItemContent(client, item) {
   try {
     return normalizeItemContent(await client.get(`/v1/items/data/${encodeURIComponent(item.itemId)}`), item);
   } catch (error) {
+    if (isCommerceBudgetAdmissionStop(error)) throw error;
     return unknownContent(error?.status === 401 || error?.status === 403 ? "content-unauthorized" : "content-request-failed");
   }
 }
@@ -121,5 +123,8 @@ export async function readItemFitment(client, item, { providerLink } = {}) {
     : fitmentPathFor(item.itemId, providerLink);
   if (!path) return unknownFitment("fitment-provider-link-invalid");
   try { return normalizeItemFitment(await client.get(path), item); }
-  catch (error) { return unknownFitment(error?.status === 401 || error?.status === 403 ? "fitment-unauthorized" : "fitment-request-failed"); }
+  catch (error) {
+    if (isCommerceBudgetAdmissionStop(error)) throw error;
+    return unknownFitment(error?.status === 401 || error?.status === 403 ? "fitment-unauthorized" : "fitment-request-failed");
+  }
 }

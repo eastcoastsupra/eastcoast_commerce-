@@ -2,10 +2,13 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Turn14Client } from "../src/turn14/client.js";
 import { supplierRequestLane } from "../src/turn14/request-lane.js";
+import { initializeCommerceBudgetHost } from "../src/turn14/commerce-budget-host.js";
+import { startSupplierPhysicalAttempt, isCommerceBudgetAdmissionStop } from "../src/turn14/physical-budget.js";
 import { optionalEnv, requiredEnv } from "../src/lib/env.js";
 
 // This job only reads the routes already exercised by the production sync.
 // Unknown fitment, inventory, media, and promotion routes are not guessed.
+const budgetSession = await initializeCommerceBudgetHost();
 const BASE_URL = "https://api.turn14.com";
 const BRAND_NAME = "Chemical Guys";
 const SAMPLE_BRANDS = ["CSF", "Mishimoto", "H&R"];
@@ -187,11 +190,11 @@ async function publicDocumentationProbe() {
   // No Authorization header, cookies, or client credentials are sent here.
   const url = `${BASE_URL}/`;
   try {
-    do { await supplierRequestLane.wait(); } while (!supplierRequestLane.tryStart());
-    const response = await fetch(url, {
+    const response = await startSupplierPhysicalAttempt({ lane: supplierRequestLane, budgetSession },
+      { method: "GET", url }, () => fetch(url, {
       method: "GET", redirect: "manual", headers: { accept: "application/json, text/html" },
       signal: AbortSignal.timeout(15000)
-    });
+    }));
     const contentType = response.headers.get("content-type") ?? "";
     const text = (await response.text()).slice(0, 500000);
     let links = [];
@@ -212,7 +215,8 @@ async function publicDocumentationProbe() {
     if (location) links.push({ path: "response.location", url: location });
     const apiRouteLiterals = [...new Set(text.match(/\/v1\/[a-z][a-z0-9_/{}/.:-]*/giu) ?? [])].slice(0, 200);
     return { url, status: response.status, contentType, links, responseSchema, apiRouteLiterals };
-  } catch {
+  } catch (error) {
+    if (isCommerceBudgetAdmissionStop(error)) throw error;
     return { url, status: null, error: "Public documentation probe unavailable." };
   }
 }
@@ -224,7 +228,7 @@ async function main() {
     clientId: requiredEnv("TURN14_CLIENT_ID"),
     clientSecret: requiredEnv("TURN14_CLIENT_SECRET"),
     baseUrl: BASE_URL,
-    httpRuntime: { timeoutMs: 30000, retries: 3, retryBaseMs: 1000 }
+    httpRuntime: { budgetSession, timeoutMs: 30000, retries: 3, retryBaseMs: 1000 }
   });
   stage = "brands";
   const brandsResponse = await client.get("/v1/brands");

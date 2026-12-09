@@ -2,6 +2,7 @@ import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises
 import { SITES } from "../src/config/sites.js";
 import { requiredEnv } from "../src/lib/env.js";
 import { Turn14Client } from "../src/turn14/client.js";
+import { initializeCommerceBudgetHost } from "../src/turn14/commerce-budget-host.js";
 import { WixCommerceClient } from "../src/wix/commerce.js";
 import { auditSiteConnection, connectionAuditExitCode, comparisonSummaryTable } from "../src/sync/connectionAudit.js";
 import { planManagedInventory, summarizeInventoryPlans } from "../src/sync/inventoryPlan.js";
@@ -24,11 +25,12 @@ async function save() {
   await rename("reports/connections/InventoryPlan.json.tmp", "reports/connections/InventoryPlan.json");
 }
 try {
+  const budgetSession = await initializeCommerceBudgetHost();
   await save();
   const inventoryPolicy = JSON.parse(await readFile(new URL("../config/InventoryOwnership.json", import.meta.url), "utf8"));
   const clientId = requiredEnv("TURN14_CLIENT_ID"), clientSecret = requiredEnv("TURN14_CLIENT_SECRET"), apiKey = requiredEnv("WIX_API_KEY");
   for (const site of Object.values(SITES)) {
-    const supplier = new Turn14Client({ clientId, clientSecret, baseUrl: "https://api.turn14.com", httpRuntime: { timeoutMs: 30000, retries: 1, retryBaseMs: 1500 } });
+    const supplier = new Turn14Client({ clientId, clientSecret, baseUrl: "https://api.turn14.com", httpRuntime: { budgetSession, timeoutMs: 30000, retries: 1, retryBaseMs: 1500 } });
     const storefront = new WixCommerceClient({ apiKey, siteId: site.siteId, httpRuntime: { timeoutMs: 30000, retries: 1 } });
     const result = await auditSiteConnection({ site, supplier, storefront,
       inspectInventorySample: async sample => {

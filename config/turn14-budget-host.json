@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "purpose": "repository-turn14-budget-host",
+  "enabled": false,
+  "profile": "commerce",
+  "scopeMode": "two-known-repositories-only",
+  "externalTraffic": "unverified",
+  "globalAccountBudgetVerified": false,
+  "ledger": {
+    "branch": "eci-turn14-budget-commerce-v1",
+    "path": "budget/ledger.json"
+  },
+  "activation": {
+    "policySha256": null,
+    "genesisCommitSha": null,
+    "genesisLedgerSha256": null,
+    "initialUsageEvidenceSha256": null,
+    "cutoverEvidenceSha256": null,
+    "reviewedReference": null,
+    "notBeforeMs": null,
+    "legacyRuntimeTransitionReference": null
+  },
+  "deploymentBlockers": [
+    "review-nonzero-initial-known-rolling-liability-and-source-clock",
+    "review-fixed-ledger-branch-and-token-permissions",
+    "verify-orphan-no-workflow-tree-and-append-only-branch-protection",
+    "review-all-supplier-physical-entrypoints-and-shared-one-process-profile",
+    "observe-budgeted-read-only-and-serial-writer-canaries",
+    "review-accounting-time-uncertainty-and-clock-proof",
+    "review-job-wide-contents-write-or-reviewed-renewal-broker",
+    "review-import-canary-sequential-process-lease-handoff",
+    "review-renewable-full-catalog-grants-and-interruption-safe-restart",
+    "preserve-existing-summary-artifact-roots-and-upload-separate-budget-receipts",
+    "review-short-cadence-serial-source-resume-before-original-24h-ttl",
+    "review-positive-acknowledgment-policy-for-known-brand-quarantine-mutation-failures"
+  ]
+}
