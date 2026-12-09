@@ -36,7 +36,13 @@ export function compareCanary({ item, pricing, inventory, content, fitment, prod
   const media = normalizeItemContent(content, normalizedItem);
   const applications = normalizeItemFitment(fitment, normalizedItem);
   const targetPrice = retailReference(sourcePricing);
-  const currentPrice = positive(product?.priceData?.price);
+  // Wix V1's read and write representations can use price or priceData.
+  // Conflicting simultaneous representations cannot establish a comparison.
+  const priceDataValue = product?.priceData?.price;
+  const priceValue = product?.price?.price;
+  const onePrice = priceDataValue === undefined ? priceValue : priceValue === undefined ? priceDataValue
+    : positive(priceDataValue) !== null && positive(priceValue) !== null && Math.round(Number(priceDataValue) * 100) === Math.round(Number(priceValue) * 100) ? priceDataValue : null;
+  const currentPrice = positive(onePrice);
   const supplierMpn = clean(sourceItem?.attributes.mfr_part_number);
   const supplierBrand = clean(sourceItem?.attributes.brand);
   const hasProduct = object(product) && product.sku === `T14-${itemId}`;

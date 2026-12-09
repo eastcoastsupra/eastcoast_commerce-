@@ -41,6 +41,15 @@ test("malformed, missing or duplicate supplier evidence never becomes availabili
   assert.equal(result.storefront.availabilityAgrees, null);
 });
 
+test("Wix read price and write priceData representations agree or remain unverified on conflict", () => {
+  const value = fixture();
+  value.product.price = { price: 10, currency: "USD" };
+  delete value.product.priceData;
+  assert.equal(compareCanary(value).storefront.priceVersusSupplierRetailReference, "equal");
+  value.product.priceData = { price: 11 };
+  assert.equal(compareCanary(value).storefront.priceVersusSupplierRetailReference, "unverified");
+});
+
 test("audit reads exact selected endpoints, records independent failures, and never writes or infers vehicle applications", async () => {
   const paths = [];
   const supplier = { async getAccessToken() { return "SECRET"; }, async get(path) {
