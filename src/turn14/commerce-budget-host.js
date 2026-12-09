@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { validateBudgetPolicy } from './budget-ledger-core.mjs';
 import { createBudgetLedgerStore, budgetDenialEvidence } from './budget-ledger-store.mjs';
 import { createBudgetSession } from './budget-session.mjs';
+import { persistBudgetInitializerPause } from './budget-initializer-pause.mjs';
 
 const error = code => Object.assign(new Error(code), { code });
 export function reviewCommerceBudgetHost({ policy, hostConfig }) {
@@ -29,6 +30,13 @@ export async function createCommerceBudgetSession(options) {
   }
 }
 let initialization;
+/** Preserve the original private admission error after its immutable forensic
+ * witness is durable. A failed persistence holds instead of claiming zero. */
+export async function stopCommerceBudgetInitialization(error, { fileSystem } = {}) {
+  await persistBudgetInitializerPause(error, { profile: 'commerce', repository: 'eastcoastsupra/eastcoast_commerce-' },
+    fileSystem === undefined ? {} : { fileSystem });
+  throw error;
+}
 /** One process-wide host for both Wix sites and all direct probes. An enabled
  * source config still needs the real store's raw run/genesis/cutover admission;
  * this function mints no session from a caller-ready flag. */
@@ -55,6 +63,6 @@ export function initializeCommerceBudgetHost() {
       return writes;
     };
     return createCommerceBudgetSession({ store, owner: store.owner, maxStartsPerChunk: 200, record });
-  })();
+  })().catch(error => stopCommerceBudgetInitialization(error));
   return initialization;
 }
