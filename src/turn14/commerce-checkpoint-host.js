@@ -36,6 +36,7 @@ export const COMMERCE_CHECKPOINT_RUNTIME_FILES = Object.freeze([
   'src/sync/catalogMatch.js', 'src/sync/commercePolicy.js', 'src/sync/content.js', 'src/sync/eligibility.js',
   'src/sync/importProducts.js', 'src/sync/promotionCheck.js', 'src/sync/updatePrices.js',
   'src/turn14/availability.js', 'src/turn14/budget-git-history.mjs', 'src/turn14/budget-ledger-core.mjs', 'src/turn14/budget-ledger-store.mjs', 'src/turn14/budget-session.mjs',
+  'src/turn14/budget-anchor-core.mjs','src/turn14/budget-actions-store.mjs','src/turn14/budget-artifact-runtime.mjs','src/turn14/budget-producer-source.mjs',
   'src/turn14/catalog-item-checkpoint.js', 'src/turn14/client.js', 'src/turn14/commerce-budget-host.js',
   'src/turn14/commerce-checkpoint-host.js', 'src/turn14/commerce-resumable-catalog.js', 'src/turn14/commerceCatalog.js', 'src/turn14/content.js',
   'src/turn14/physical-budget.js', 'src/turn14/request-lane.js', 'src/wix/client.js', 'src/wix/commerce.js'
@@ -111,7 +112,7 @@ function verifyRun(run, runId, workflow, { current = false } = {}) {
 }
 function verifyJobs(raw, run, { beforeProvider = false } = {}) {
   if (raw?.total_count !== 1 || raw.jobs?.length !== 1) fail('COMMERCE_CHECKPOINT_JOBS_UNVERIFIED');
-  const job = raw.jobs[0], required = ['Set up job', 'Run actions/checkout@v4', 'Run actions/setup-node@v4', 'Run npm run validate', PROVIDER, UPLOAD, SUMMARY_UPLOAD];
+  const job = raw.jobs[0], required = ['Set up job', 'Run actions/checkout@v4', 'Run actions/setup-node@v4', 'Run npm run validate', 'Prepare immutable physical budget artifact runtime', PROVIDER, UPLOAD, SUMMARY_UPLOAD];
   const cleanup = new Set(['Post Run actions/setup-node@v4', 'Post Run actions/checkout@v4', 'Complete job']);
   if (job.run_id !== run.id || job.run_attempt !== 1 || job.head_sha !== run.head_sha || job.status !== 'completed' ||
       !Array.isArray(job.steps) || job.steps.some(s => !required.includes(s.name) && !cleanup.has(s.name)) ||

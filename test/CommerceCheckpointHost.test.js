@@ -20,7 +20,7 @@ const run = (id, number, created = NOW - 20000) => ({ id: Number(id), repository
   run_attempt: 1, event: 'workflow_dispatch', head_sha: SOURCE_HEAD, run_number: number, workflow_id: 123,
   status: 'completed', conclusion: 'success', created_at: new Date(created).toISOString(), updated_at: new Date(NOW - 4000).toISOString() });
 function jobs(meta) {
-  const names = ['Set up job', 'Run actions/checkout@v4', 'Run actions/setup-node@v4', 'Run npm run validate', PROVIDER,
+  const names = ['Set up job', 'Run actions/checkout@v4', 'Run actions/setup-node@v4', 'Run npm run validate', 'Prepare immutable physical budget artifact runtime', PROVIDER,
     'Retain resumable supplier identity checkpoint', 'Run actions/upload-artifact@v4', 'Post Run actions/checkout@v4', 'Complete job'];
   return { total_count: 1, jobs: [{ run_id: meta.id, run_attempt: 1, head_sha: meta.head_sha, status: 'completed', conclusion: 'success',
     steps: names.map((name, i) => ({ name, number: i + 1, status: 'completed', conclusion: 'success' })) }] };

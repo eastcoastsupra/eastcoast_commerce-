@@ -9,7 +9,8 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
 
 concurrency:
   group: eastcoast-commerce-writes
@@ -25,18 +26,38 @@ jobs:
         with:
           node-version: 22
       - run: npm run validate
+      - name: Prepare immutable physical budget artifact runtime
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import { join } from 'node:path';
+          const policy = JSON.parse(readFileSync('config/turn14-budget-policy.json', 'utf8'));
+          const host = JSON.parse(readFileSync('config/turn14-budget-host.json', 'utf8'));
+          if (policy.enabled !== host.enabled) throw new Error('BUDGET_SOURCE_FLAG_MISMATCH');
+          if (policy.enabled) {
+            if (!process.env.RUNNER_TEMP) throw new Error('BUDGET_PRIVATE_RUNTIME_REQUIRED');
+            const result = spawnSync('npm', ['install', '--prefix', join(process.env.RUNNER_TEMP, 'budget-tools'), '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=false', '--save-exact', '@actions/artifact@2.3.2'], { stdio: 'inherit' });
+            if (result.error || result.status !== 0) throw new Error('BUDGET_ARTIFACT_RUNTIME_INSTALL_FAILED');
+          }
+          NODE
       - name: Preview both stores with aggregate reporting
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           TURN14_CLIENT_ID: ${{ secrets.TURN14_CLIENT_ID }}
           TURN14_CLIENT_SECRET: ${{ secrets.TURN14_CLIENT_SECRET }}
           WIX_API_KEY: ${{ secrets.WIX_API_KEY }}
           TARGET_BRANDS: ${{ inputs.brand }}
-        run: |
-          if [ -n "$TARGET_BRANDS" ]; then
-            node scripts/SyncCommerce.mjs --brands "$TARGET_BRANDS"
-          else
-            node scripts/SyncCommerce.mjs
-          fi
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { spawn } = require('node:child_process');
+            const command = "if [ -n \"$TARGET_BRANDS\" ]; then\n  node scripts/SyncCommerce.mjs --brands \"$TARGET_BRANDS\"\nelse\n  node scripts/SyncCommerce.mjs\nfi";
+            await new Promise((resolve, reject) => {
+              const child = spawn('bash', ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', command], { stdio: 'inherit', env: process.env });
+              child.once('error', reject);
+              child.once('exit', (code, signal) => code === 0 ? resolve() : reject(new Error(`BUDGET_PROVIDER_EXIT_${code ?? signal}`)));
+            });
       - uses: actions/upload-artifact@v4
         if: always()
         with:

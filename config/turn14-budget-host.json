@@ -18,12 +18,12 @@
     "cutoverEvidenceSha256": null,
     "reviewedReference": null,
     "notBeforeMs": null,
-    "legacyRuntimeTransitionReference": null
+    "legacyRuntimeTransitionReference": null,
+    "initialAnchoredStateSha256": null
   },
   "deploymentBlockers": [
     "review-nonzero-initial-known-rolling-liability-and-source-clock",
     "review-fixed-ledger-branch-and-token-permissions",
-    "verify-orphan-no-workflow-tree-and-append-only-branch-protection",
     "review-all-supplier-physical-entrypoints-and-shared-one-process-profile",
     "observe-budgeted-read-only-and-serial-writer-canaries",
     "review-accounting-time-uncertainty-and-clock-proof",
@@ -32,6 +32,10 @@
     "review-renewable-full-catalog-grants-and-interruption-safe-restart",
     "preserve-existing-summary-artifact-roots-and-upload-separate-budget-receipts",
     "review-short-cadence-serial-source-resume-before-original-24h-ttl",
-    "review-positive-acknowledgment-policy-for-known-brand-quarantine-mutation-failures"
-  ]
+    "review-positive-acknowledgment-policy-for-known-brand-quarantine-mutation-failures",
+    "verify-immutable-intent-CAS-grant-ACK-highwater-and-branch-rollback-proof",
+    "verify-tail-compaction-preserves-all-rolling-liability-and-original-times"
+  ],
+  "authorityMode": "immutable-actions-highwater-v1",
+  "budgetResumeDispatcherEnabled": false
 }

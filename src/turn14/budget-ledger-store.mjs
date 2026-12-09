@@ -2,6 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { budgetDigest, budgetPolicySha256, validateBudgetPolicy, validateBudgetLedger,
   reserveBudgetChunk, recordBudgetOwnerTerminal, verifyBudgetLedgerTransition } from './budget-ledger-core.mjs';
 import { createBudgetGitHistory } from './budget-git-history.mjs';
+import { createBudgetArtifactRuntime, isBudgetArtifactAck } from './budget-artifact-runtime.mjs';
+import { createBudgetProducerSourceLoader } from './budget-producer-source.mjs';
 
 const stores = new WeakSet();
 const denials = new WeakMap();
@@ -32,11 +34,14 @@ export function validateBudgetHostConfig(config, policy, profile) {
   if (!s || config?.schemaVersion !== 1 || config.purpose !== 'repository-turn14-budget-host' || typeof config.enabled !== 'boolean' ||
       config.profile !== profile || config.scopeMode !== 'two-known-repositories-only' || config.externalTraffic !== 'unverified' ||
       config.globalAccountBudgetVerified !== false || config.ledger?.branch !== s.branch || config.ledger.path !== 'budget/ledger.json') fail('BUDGET_HOST_SCOPE_INVALID');
+  const mode=config.authorityMode??'protected-branch-preview-only';
+  if(!['protected-branch-preview-only','immutable-actions-highwater-v1'].includes(mode))fail('BUDGET_HOST_AUTHORITY_INVALID');
   if (!config.enabled || !policy.enabled) fail('BUDGET_DISABLED');
   const a = config.activation;
-  if (!a || a.policySha256 !== budgetPolicySha256(policy) || !sha(a.genesisCommitSha) || !hash(a.genesisLedgerSha256) ||
+  if (!a || a.policySha256 !== budgetPolicySha256(policy) || !hash(a.genesisLedgerSha256) ||
       !hash(a.initialUsageEvidenceSha256) || !hash(a.cutoverEvidenceSha256) || !text(a.reviewedReference) ||
       !Number.isSafeInteger(a.notBeforeMs) || a.notBeforeMs < 0 || profile === 'offroad' && !text(a.legacyRuntimeTransitionReference)) fail('BUDGET_ACTIVATION_PROOF_REQUIRED');
+  if(mode==='protected-branch-preview-only'&&!sha(a.genesisCommitSha)||mode==='immutable-actions-highwater-v1'&&!hash(a.initialAnchoredStateSha256))fail('BUDGET_ACTIVATION_PROOF_REQUIRED');
   return structuredClone(config);
 }
 
@@ -44,7 +49,7 @@ export function validateBudgetHostConfig(config, policy, profile) {
  * ledger. Every grant is SHA-CAS committed before an opaque session can use it.
  * GITHUB_TOKEN contents:write is a job permission, never a step permission. */
 export async function createBudgetLedgerStore({ policy: inputPolicy, profile, hostConfig, env = process.env,
-  fetcher = globalThis.fetch, monotonicNow = () => performance.now() } = {}) {
+  fetcher = globalThis.fetch, monotonicNow = () => performance.now(), artifactClientFactory = null, artifactRunCommand } = {}) {
   const policy = freeze(validateBudgetPolicy(inputPolicy)), config = freeze(validateBudgetHostConfig(hostConfig, policy, profile)), scope = scopes[profile];
   if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REPOSITORY !== scope.repository || env.GITHUB_REF !== 'refs/heads/main' ||
       env.GITHUB_RUN_ATTEMPT !== '1' || !id(env.GITHUB_RUN_ID) || !sha(env.GITHUB_SHA) || !text(env.GITHUB_TOKEN) ||
@@ -103,6 +108,35 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
   const committedPolicy=await sourceConfig('turn14-budget-policy',owner.headSha),committedHost=await sourceConfig('turn14-budget-host',owner.headSha);
   if(budgetDigest(committedPolicy)!==budgetDigest(policy)||budgetDigest(committedHost)!==budgetDigest(config))fail('BUDGET_SOURCE_CONFIG_UNVERIFIED');
   const requestClass = profile === 'offroad' && run.path === '.github/workflows/bulk-intake.yml' ? 'discovery' : 'normal';
+  if(config.authorityMode==='immutable-actions-highwater-v1') {
+    const artifactRuntime=await createBudgetArtifactRuntime({env,repository:scope.repository,profile,policy,hostConfig:config,fetcher,
+      artifactClientFactory,...(artifactRunCommand?{runCommand:artifactRunCommand}:{})});
+    const loadProducerHeader=createBudgetProducerSourceLoader({profile,repository:scope.repository,api});
+    const verifyCurrentPolicy=async()=>({policyFile:await api(`/repos/${scope.repository}/contents/config/turn14-budget-policy.json?ref=main`),
+      hostFile:await api(`/repos/${scope.repository}/contents/config/turn14-budget-host.json?ref=main`)});
+    const {createAnchoredBudgetStoreImplementation}=await import('./budget-actions-store.mjs');
+    const impl=await createAnchoredBudgetStoreImplementation({policy,profile,config,scope,owner,run,definition,api,clock:{nowInterval},
+      artifactRuntime,loadProducerHeader,verifyCurrentPolicy,requestClass,fail});
+    let issued=false,stoppedError=null;
+    const store=Object.freeze({...impl,owner,policy,profile,requestClass,config,nowInterval,
+      provenance:freeze({repository:scope.repository,ref:'refs/heads/main',workflowPath:run.path,workflowName:definition.name,
+        runId:owner.runId,runAttempt:1,headSha:owner.headSha}),
+      async reserve(maxStarts) {
+        if(stoppedError)throw stoppedError;
+        try {
+          const result=await impl.reserve(maxStarts),row=result?.reservation;
+          if(!isBudgetArtifactAck(result?.grantAck)||budgetDigest(row?.owner)!==budgetDigest(owner)||row.maxStarts!==maxStarts||
+            !hash(result.ledgerSha256)||!hash(result.anchoredStateSha256))fail('BUDGET_ACTIONS_GRANT_ACK_REQUIRED');
+          issued=true;return freeze(structuredClone({...result,grantAck:undefined}));
+        }catch(error){
+          stoppedError=error instanceof BudgetAdmissionError?error:new BudgetAdmissionError(error.code||'BUDGET_ADMISSION_STOPPED',
+            Object.fromEntries(['window','used','limit','fullLimit','requestClass','retryNotBeforeMs'].filter(k=>['string','number'].includes(typeof error[k])).map(k=>[k,error[k]])));
+          denials.set(stoppedError,{store,evidence:{requestedStarts:maxStarts,noPriorGrantedCapacity:!issued,code:stoppedError.code}});throw stoppedError;
+        }
+      }
+    });
+    stores.add(store);return store;
+  }
   const protection = await api(`/repos/${scope.repository}/branches/${scope.branch}/protection`);
   if (protection.allow_force_pushes?.enabled !== false || protection.allow_deletions?.enabled !== false ||
       protection.enforce_admins?.enabled !== true || protection.required_linear_history?.enabled !== true) fail('BUDGET_BRANCH_PROTECTION_REQUIRED');
