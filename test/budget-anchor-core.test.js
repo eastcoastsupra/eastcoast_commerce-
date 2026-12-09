@@ -5,7 +5,8 @@ import { budgetDigest, budgetUsage, createBudgetLedger, validateBudgetLedger, re
   verifyBudgetLedgerTransition } from '../src/turn14/budget-ledger-core.mjs';
 import { createAnchoredBudgetState, validateAnchoredBudgetState, wrapAnchoredBudgetAppend, createBudgetAnchorIntent,
   validateBudgetAnchorIntent, createBudgetGrantAnchor, validateBudgetGrantAnchor, assertBudgetAnchorAuthority,
-  recoverBudgetAnchorIntents, compactAnchoredBudgetState, verifyAnchoredTransition, budgetAnchorArtifactName } from '../src/turn14/budget-anchor-core.mjs';
+  recoverBudgetAnchorIntents, compactAnchoredBudgetState, verifyAnchoredTransition, budgetAnchorArtifactName,
+  createInitialHistoricalDebt, validateInitialHistoricalDebt, anchoredBudgetUsage, reserveAnchoredBudgetChunk } from '../src/turn14/budget-anchor-core.mjs';
 
 const NOW = 1800000000000, DAY = 86400000;
 const policy = JSON.parse(await readFile(new URL('../config/turn14-budget-policy.json', import.meta.url), 'utf8'));
@@ -162,4 +163,110 @@ test('future/server-clock regressions and incomplete proof metadata cannot make 
   for (const bad of [{ ...proof(who()), repository: 'other/repo' }, { ...proof(who()), completedAtMs: NOW + 30000 }, { ...proof(who()), runAttempt: 2 }]) {
     assert.throws(() => recoverBudgetAnchorIntents(f.before, policy, { intents: [f.intent], terminalProofs: [bad], serverTime: clock(NOW + 20000) }), { code: 'BUDGET_ANCHOR_TERMINAL_PROOF_REQUIRED' });
   }
+});
+
+const bucket = (runId, amount, latestPossibleStartMs) => ({ key: `${runId}:${runId}1:1`, runId, jobId: `${runId}1`, headSha: 'd'.repeat(40),
+  runAttempt: 1, workflowPath: '.github/workflows/bulk-refresh.yml', amount, latestPossibleStartMs, evidenceSha256: budgetDigest({ runId, amount, latestPossibleStartMs }) });
+function debtReceipt(ledger, buckets) {
+  return createInitialHistoricalDebt({ schemaVersion: 1, purpose: 'turn14-initial-historical-debt', profile: ledger.profile, repository: ledger.repository,
+    policySha256: ledger.policySha256, cutover: clock(), residualSeedSha256: budgetDigest(ledger.seed), evidenceSha256: 'e'.repeat(64), buckets }, ledger, policy);
+}
+function withDebt(buckets) { const base = initial(); return createAnchoredBudgetState(base.ledger, policy, { initialHistoricalDebt: debtReceipt(base.ledger, buckets) }); }
+function reserveOptions(state, { at = NOW, maxStarts = 200, requestClass = 'normal', owner = who() } = {}) {
+  const serverTime = clock(at); return { owner, chunkId: `r${owner.runId}-${owner.processNonce}-${state.anchorRevision + 1}`, maxStarts, requestClass,
+    serverTime, notBeforeMs: serverTime.latestMs + policy.clockSafetyMs, notAfterMs: serverTime.latestMs + policy.clockSafetyMs + policy.maxGrantDurationMs };
+}
+
+test('historical buckets age by their original terminal upper bounds rather than the cutover; residual seed stays fixed', () => {
+  const oldEnd = NOW - 2 * 3600000, recentEnd = NOW - 600000;
+  const state = withDebt([bucket('101', 1000, oldEnd), bucket('102', 2400, recentEnd)]), receipt = copy(state.initialHistoricalDebt);
+  assert.equal(validateInitialHistoricalDebt(receipt, state.ledger, policy).sha256, receipt.sha256);
+  const usage = anchoredBudgetUsage(state, policy, clock()); assert.equal(usage.hour.used, 2500); assert.equal(usage.day.used, 3500);
+  const expiry = recentEnd + 3600000 + policy.clockSafetyMs;
+  assert.equal(anchoredBudgetUsage(state, policy, clock(expiry)).hour.used, 2500, 'inclusive upper clock expiry retains the complete bucket');
+  assert.equal(anchoredBudgetUsage(state, policy, clock(expiry + 1)).hour.used, 100);
+  assert.equal(anchoredBudgetUsage(state, policy, clock(oldEnd + DAY + policy.clockSafetyMs)).day.used, 3500);
+  assert.equal(anchoredBudgetUsage(state, policy, clock(oldEnd + DAY + policy.clockSafetyMs + 1)).day.used, 2500);
+  assert.deepEqual(state.initialHistoricalDebt, receipt); assert.equal(state.ledger.seed.latestPossibleStartMs, NOW + 1000);
+});
+
+test('combined admission preserves discovery capacity, exact idempotency and age-based retry time without refunding historical debt', () => {
+  const end = NOW - 600000, state = withDebt([bucket('101', 2400, end)]);
+  assert.throws(() => reserveAnchoredBudgetChunk(state, policy, reserveOptions(state)), e => e.code === 'BUDGET_ROLLING_CAP_EXHAUSTED' &&
+    e.window === 'hour' && e.used === 2500 && e.limit === 2600 && e.retryNotBeforeMs === end + 3600000 + policy.clockSafetyMs + 1);
+  const discovery = reserveAnchoredBudgetChunk(state, policy, reserveOptions(state, { requestClass: 'discovery' }));
+  assert.equal(discovery.state.anchorRevision, 1); assert.equal(anchoredBudgetUsage(discovery.state, policy, clock()).hour.used, 2700);
+  assert.equal(discovery.productionAdmission, false); assert.equal(discovery.replayed, false);
+  const replay = reserveAnchoredBudgetChunk(discovery.state, policy, reserveOptions(state, { requestClass: 'discovery' }));
+  assert.equal(replay.replayed, true); assert.deepEqual(replay.state, discovery.state);
+  assert.deepEqual(discovery.state.initialHistoricalDebt, state.initialHistoricalDebt);
+  assert.equal(verifyAnchoredTransition(state, discovery.state, policy, { serverTime: clock() }), true);
+  const normal = reserveAnchoredBudgetChunk(state, policy, reserveOptions(state, { maxStarts: 100 }));
+  assert.equal(anchoredBudgetUsage(normal.state, policy, clock()).hour.used, 2600);
+});
+
+test('direct V1 reducers cannot bypass historical day debt through wrap, resealed transition or an immutable INTENT', () => {
+  const state = withDebt([bucket('101', 18000, NOW - 2 * 3600000)]), options = reserveOptions(state);
+  assert.equal(budgetUsage(state.ledger, policy, clock()).day.used, 100, 'the unchanged V1 layer intentionally cannot see the external receipt');
+  assert.throws(() => reserveAnchoredBudgetChunk(state, policy, options), e => e.code === 'BUDGET_ROLLING_CAP_EXHAUSTED' && e.window === 'day' && e.used === 18100);
+  const inner = reserveBudgetChunk(state.ledger, policy, options);
+  assert.throws(() => wrapAnchoredBudgetAppend(state, inner.ledger, policy), { code: 'BUDGET_ROLLING_CAP_EXHAUSTED' });
+  const after = seal({ ...state, ledger: inner.ledger, anchorRevision: 1, previousStateSha256: state.sha256 });
+  assert.throws(() => verifyAnchoredTransition(state, after, policy, { serverTime: clock() }), { code: 'BUDGET_ROLLING_CAP_EXHAUSTED' });
+  assert.throws(() => createBudgetAnchorIntent({ before: state, after, policy, owner: who(), chunkId: options.chunkId, serverTime: clock() }), { code: 'BUDGET_ROLLING_CAP_EXHAUSTED' });
+  const afterExpiry = NOW - 2 * 3600000 + DAY + policy.clockSafetyMs + 1;
+  const admitted = reserveAnchoredBudgetChunk(state, policy, reserveOptions(state, { at: afterExpiry }));
+  assert.equal(anchoredBudgetUsage(admitted.state, policy, clock(afterExpiry)).day.used, 300);
+  assert.deepEqual(admitted.state.initialHistoricalDebt, state.initialHistoricalDebt);
+});
+
+test('receipt validation rejects malformed or ambiguous jobs, future clocks, seed substitutions and arithmetic overflow', () => {
+  const base = initial(), receipt = debtReceipt(base.ledger, [bucket('102', 7, NOW - 10000), bucket('101', 9, NOW - 20000)]);
+  assert.deepEqual(receipt.buckets.map(r => r.runId), ['101', '102']);
+  for (const change of [
+    r => { r.buckets.reverse(); }, r => { r.buckets.push(copy(r.buckets[0])); }, r => { r.buckets[0].amount = 0; },
+    r => { r.buckets[0].latestPossibleStartMs = NOW + 1002; }, r => { r.buckets[0].runAttempt = 2; },
+    r => { r.buckets[0].workflowPath = '../provider.js'; }, r => { r.buckets[0].key = 'unbound-alias'; },
+    r => { r.buckets[0].evidenceSha256 = 'not-a-hash'; }, r => { r.residualSeedSha256 = 'a'.repeat(64); },
+    r => { r.cutover.latestMs--; }, r => { r.profile = 'commerce'; }, r => { r.buckets[0].amount = Number.MAX_SAFE_INTEGER; },
+  ]) { const changed = copy(receipt); change(changed); assert.throws(() => validateInitialHistoricalDebt(seal(changed), base.ledger, policy)); }
+  const zeroSeed = copy(base.ledger); zeroSeed.seed.hour = 0; zeroSeed.seed.day = 0;
+  assert.throws(() => createAnchoredBudgetState(seal(zeroSeed), policy, { initialHistoricalDebt: receipt }));
+  const altered = seal({ ...base, initialHistoricalDebt: receipt });
+  assert.notEqual(altered.sha256, base.sha256, 'the outer initial-state pin binds the full immutable debt receipt');
+  const legacy = copy(base); delete legacy.initialHistoricalDebt; const sealedLegacy = seal(legacy);
+  assert.deepEqual(validateAnchoredBudgetState(sealedLegacy, policy), sealedLegacy, 'old OFF fixture hashes are not silently rewritten');
+  assert.equal(base.initialHistoricalDebt, null);
+});
+
+test('recovery and immutable authority charge historical plus unknown debt and reject a different historical receipt', () => {
+  const before = withDebt([bucket('101', 1000, NOW - 2 * 3600000)]), f = planned(before), serverTime = clock(NOW + 20000);
+  const pending = assertBudgetAnchorAuthority({ state: before, genesisStateSha256: before.sha256, intents: [f.intent], policy, serverTime });
+  assert.equal(pending.effectiveUsage.day.used, 1300); assert.equal(pending.effectiveUsage.hour.used, 300);
+  const result = recoverBudgetAnchorIntents(before, policy, { intents: [f.intent], terminalProofs: [proof(who())], serverTime });
+  assert.equal(result.proof.usageBefore.day.used, 1100); assert.equal(result.proof.usageAfter.day.used, 1300);
+  assert.deepEqual(result.state.initialHistoricalDebt, before.initialHistoricalDebt);
+  assert.equal(verifyAnchoredTransition(before, result.state, policy, { operation: 'recovery', proof: result.proof, serverTime }), true);
+  const other = withDebt([bucket('101', 999, NOW - 2 * 3600000)]), otherPlan = planned(other);
+  assert.throws(() => recoverBudgetAnchorIntents(before, policy, { intents: [otherPlan.intent], terminalProofs: [proof(who())], serverTime }), { code: 'BUDGET_ANCHOR_RECOVERY_SCOPE_INVALID' });
+  assert.throws(() => assertBudgetAnchorAuthority({ state: before, genesisStateSha256: before.sha256, intents: [otherPlan.intent], policy, serverTime }), { code: 'BUDGET_ANCHOR_AUTHORITY_SCOPE_INVALID' });
+  const stripped = seal({ ...f.state, initialHistoricalDebt: null });
+  assert.throws(() => verifyAnchoredTransition(before, stripped, policy, { serverTime: clock() }), { code: 'BUDGET_ANCHOR_STATE_CHAIN_INVALID' });
+  const nearCap = withDebt([bucket('101', 17000, NOW - 2 * 3600000)]), intents = [], terminals = [];
+  for (let n = 0; n < 6; n++) { const owner = who(String(200 + n), n.toString(16)); intents.push(planned(nearCap, { owner }).intent); terminals.push(proof(owner)); }
+  const debtOnly = recoverBudgetAnchorIntents(nearCap, policy, { intents, terminalProofs: terminals, serverTime });
+  assert.equal(debtOnly.proof.usageAfter.day.used, 18300, 'unknown INTENTs add their full amount even above the profile cap');
+  assert.equal(debtOnly.productionAdmission, false);
+  assert.throws(() => reserveAnchoredBudgetChunk(debtOnly.state, policy, reserveOptions(debtOnly.state,
+    { owner: who('999', 'f'), at: NOW + 20000, maxStarts: 1 })), { code: 'BUDGET_ROLLING_CAP_EXHAUSTED' });
+});
+
+test('compaction retains the complete original historical receipt including expired buckets without re-aging seed or changing combined usage', () => {
+  const f = planned(withDebt([bucket('101', 1777, NOW - 10000)])), state = f.state, receipt = copy(state.initialHistoricalDebt);
+  const at = clock(NOW + DAY + 600000), usage = anchoredBudgetUsage(state, policy, at);
+  const compacted = compactAnchoredBudgetState(state, policy, { terminalProofs: [proof(who())], serverTime: at });
+  assert.deepEqual(compacted.state.initialHistoricalDebt, receipt); assert.equal(compacted.state.initialHistoricalDebt.buckets.length, 1);
+  assert.deepEqual(compacted.state.ledger.seed, state.ledger.seed); assert.deepEqual(anchoredBudgetUsage(compacted.state, policy, at), usage);
+  assert.equal(compacted.proof.usageSha256, budgetDigest(usage));
+  assert.equal(verifyAnchoredTransition(state, compacted.state, policy, { operation: 'compaction', proof: compacted.proof, serverTime: at }), true);
 });

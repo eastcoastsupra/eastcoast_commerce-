@@ -1,5 +1,5 @@
 import { BUDGET_PROFILES, budgetDigest, budgetPolicySha256, validateBudgetPolicy, validateBudgetLedger,
-  verifyBudgetLedgerTransition, budgetUsage } from './budget-ledger-core.mjs';
+  verifyBudgetLedgerTransition, budgetUsage, reserveBudgetChunk } from './budget-ledger-core.mjs';
 
 /** Canonical accounting records only. Neither an INTENT, a GRANT-shaped object
  * nor any caller flag is a transport permission. The host must authenticate the
@@ -19,6 +19,8 @@ const seal = value => { const v = clone(value); delete v.sha256; return { ...v, 
 const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
 const invariant = l => ({ schemaVersion: l.schemaVersion, purpose: l.purpose, allocationId: l.allocationId, profile: l.profile,
   repository: l.repository, policySha256: l.policySha256, createdAtMs: l.createdAtMs, seed: l.seed, genesisSha256: l.genesisSha256 });
+const historicalDebt = state => state.initialHistoricalDebt ?? null;
+const sameStateInvariant = (a, b) => same(invariant(a.ledger), invariant(b.ledger)) && same(historicalDebt(a), historicalDebt(b));
 
 function clock(value, policy, previous = null) {
   exact(value, ['earliestMs', 'latestMs'], 'BUDGET_ANCHOR_CLOCK_INVALID');
@@ -52,29 +54,116 @@ function assertTerminalFor(proofs, who, reservations = [], clockSafetyMs = 0) {
   return p;
 }
 
-export function createAnchoredBudgetState(ledger, inputPolicy) {
+/** The host authenticates the complete historical listing, source caps and
+ * terminal job clocks. A digest or this pure receipt is never that authority.
+ * Amounts count ALL possible physical starts as GET; even excess debt is kept. */
+export function createInitialHistoricalDebt(input, ledgerInput, inputPolicy) {
+  const policy = validateBudgetPolicy(inputPolicy), ledger = validateBudgetLedger(ledgerInput, policy);
+  exact(input, ['schemaVersion', 'purpose', 'profile', 'repository', 'policySha256', 'cutover', 'residualSeedSha256', 'evidenceSha256', 'buckets'], 'BUDGET_INITIAL_DEBT_INVALID');
+  const at = clock(input.cutover, policy);
+  if (input.schemaVersion !== 1 || input.purpose !== 'turn14-initial-historical-debt' || input.profile !== ledger.profile ||
+      input.repository !== ledger.repository || input.policySha256 !== ledger.policySha256 || !hash(input.residualSeedSha256) ||
+      input.residualSeedSha256 !== budgetDigest(ledger.seed) || !hash(input.evidenceSha256) || at.latestMs !== ledger.createdAtMs ||
+      at.latestMs !== ledger.seed.latestPossibleStartMs || !Array.isArray(input.buckets) || input.buckets.length > 100000)
+    fail('BUDGET_INITIAL_DEBT_INVALID');
+  const seen = new Set(); let amount = 0;
+  const buckets = input.buckets.map(row => {
+    exact(row, ['key', 'runId', 'jobId', 'headSha', 'runAttempt', 'workflowPath', 'amount', 'latestPossibleStartMs', 'evidenceSha256'], 'BUDGET_INITIAL_DEBT_BUCKET_INVALID');
+    if (!id(row.runId) || !id(row.jobId) || !sha(row.headSha) || row.runAttempt !== 1 || row.key !== `${row.runId}:${row.jobId}:1` ||
+        !/^\.github\/workflows\/[A-Za-z0-9_-]+\.ya?ml$/u.test(row.workflowPath ?? '') || !integer(row.amount) || row.amount < 1 ||
+        !integer(row.latestPossibleStartMs) || row.latestPossibleStartMs > at.latestMs || !hash(row.evidenceSha256) || seen.has(row.key))
+      fail('BUDGET_INITIAL_DEBT_BUCKET_INVALID');
+    // Validate all future expiry arithmetic now, including presently expired
+    // buckets; the original receipt is retained through every compaction.
+    add(row.latestPossibleStartMs, DAY, policy.clockSafetyMs, 1);
+    seen.add(row.key); amount = add(amount, row.amount); return clone(row);
+  }).sort((a, b) => a.key.localeCompare(b.key));
+  add(amount, ledger.seed.day);
+  return freeze(seal({ ...input, cutover: at, buckets }));
+}
+export function validateInitialHistoricalDebt(input, ledger, inputPolicy) {
+  exact(input, ['schemaVersion', 'purpose', 'profile', 'repository', 'policySha256', 'cutover', 'residualSeedSha256', 'evidenceSha256', 'buckets', 'sha256'], 'BUDGET_INITIAL_DEBT_INVALID');
+  const value = clone(input); delete value.sha256;
+  const actual = createInitialHistoricalDebt(value, ledger, inputPolicy);
+  if (!hash(input.sha256) || !same(actual, input)) fail('BUDGET_INITIAL_DEBT_INVALID');
+  return clone(actual);
+}
+
+export function createAnchoredBudgetState(ledger, inputPolicy, { initialHistoricalDebt = null } = {}) {
   const policy = validateBudgetPolicy(inputPolicy), value = validateBudgetLedger(ledger, policy);
   return freeze(seal({ schemaVersion: 2, purpose: 'turn14-anchored-budget-state', anchorRevision: 0, compactionGeneration: 0,
-    previousStateSha256: null, ledger: value }));
+    previousStateSha256: null, ledger: value, initialHistoricalDebt: initialHistoricalDebt === null ? null : validateInitialHistoricalDebt(initialHistoricalDebt, value, policy) }));
 }
 export function validateAnchoredBudgetState(input, inputPolicy, { expectedLedgerGenesisSha256 = null, minimumAnchorRevision = 0 } = {}) {
   const policy = validateBudgetPolicy(inputPolicy);
-  exact(input, ['schemaVersion', 'purpose', 'anchorRevision', 'compactionGeneration', 'previousStateSha256', 'ledger', 'sha256'], 'BUDGET_ANCHORED_STATE_SCHEMA_INVALID');
+  // Original OFF-mode state hashes remain readable. New states always carry
+  // explicit null or the receipt; enabled admission additionally pins a
+  // nonnull receipt in the authenticated host configuration.
+  exact(input, ['schemaVersion', 'purpose', 'anchorRevision', 'compactionGeneration', 'previousStateSha256', 'ledger', 'sha256',
+    ...(Object.hasOwn(input ?? {}, 'initialHistoricalDebt') ? ['initialHistoricalDebt'] : [])], 'BUDGET_ANCHORED_STATE_SCHEMA_INVALID');
   if (input.schemaVersion !== 2 || input.purpose !== 'turn14-anchored-budget-state' || !integer(input.anchorRevision) || !integer(input.compactionGeneration) ||
       input.compactionGeneration > input.anchorRevision || !integer(minimumAnchorRevision) || input.anchorRevision < minimumAnchorRevision ||
       (input.anchorRevision === 0 ? input.previousStateSha256 !== null || input.compactionGeneration !== 0 : !hash(input.previousStateSha256)) ||
       !hash(input.sha256) || seal(input).sha256 !== input.sha256) fail('BUDGET_ANCHORED_STATE_INVALID');
   validateBudgetLedger(input.ledger, policy, { expectedGenesisSha256: expectedLedgerGenesisSha256 });
+  if (Object.hasOwn(input, 'initialHistoricalDebt') && input.initialHistoricalDebt === undefined) fail('BUDGET_INITIAL_DEBT_INVALID');
+  if (historicalDebt(input) !== null) validateInitialHistoricalDebt(input.initialHistoricalDebt, input.ledger, policy);
   return clone(input);
 }
 function wrap(before, ledger, policy, { revision = add(before.anchorRevision, 1), compactionGeneration = before.compactionGeneration } = {}) {
   return freeze(seal({ schemaVersion: 2, purpose: 'turn14-anchored-budget-state', anchorRevision: revision, compactionGeneration,
-    previousStateSha256: before.sha256, ledger: validateBudgetLedger(ledger, policy) }));
+    previousStateSha256: before.sha256, ledger: validateBudgetLedger(ledger, policy), initialHistoricalDebt: historicalDebt(before) }));
 }
 export function wrapAnchoredBudgetAppend(beforeInput, nextLedger, inputPolicy) {
   const policy = validateBudgetPolicy(inputPolicy), before = validateAnchoredBudgetState(beforeInput, policy);
   verifyBudgetLedgerTransition(before.ledger, nextLedger, policy);
+  assertCombinedAdmission(before, nextLedger, policy);
   return wrap(before, nextLedger, policy);
+}
+
+export function anchoredBudgetUsage(input, inputPolicy, serverTime) {
+  const policy = validateBudgetPolicy(inputPolicy), state = validateAnchoredBudgetState(input, policy), at = clock(serverTime, policy, state.ledger.clock);
+  const result = budgetUsage(state.ledger, policy, at);
+  for (const [name, duration] of [['hour', 3600000], ['day', DAY]]) {
+    for (const row of historicalDebt(state)?.buckets ?? []) {
+      const untilMs = add(row.latestPossibleStartMs, duration, policy.clockSafetyMs);
+      if (at.earliestMs > untilMs) continue;
+      result[name].used = add(result[name].used, row.amount);
+      result[name].charges.push({ amount: row.amount, untilMs, kind: 'initial-historical-debt', key: row.key });
+      result[name].nextExpiryMs = Math.min(result[name].nextExpiryMs ?? Infinity, add(untilMs, 1));
+    }
+  }
+  return result;
+}
+function combinedAdmission(before, policy, { maxStarts, requestClass }, serverTime) {
+  for (const [name, window] of Object.entries(anchoredBudgetUsage(before, policy, serverTime))) {
+    const limit = window.limit - (requestClass === 'normal' ? policy.profiles[before.ledger.profile].discoveryReserve[name] : 0);
+    if (add(window.used, maxStarts) <= limit) continue;
+    let remaining = window.used, retryAt = null;
+    for (const charge of [...window.charges].sort((a, b) => a.untilMs - b.untilMs)) {
+      remaining -= charge.amount; retryAt = add(charge.untilMs, 1); if (add(remaining, maxStarts) <= limit) break;
+    }
+    fail('BUDGET_ROLLING_CAP_EXHAUSTED', { window: name, used: window.used, limit, fullLimit: window.limit, requestClass, retryNotBeforeMs: retryAt });
+  }
+}
+function assertCombinedAdmission(before, nextLedger, policy) {
+  if (nextLedger.reservations.length !== before.ledger.reservations.length + 1) return;
+  combinedAdmission(before, policy, nextLedger.reservations.at(-1), nextLedger.clock);
+}
+export function reserveAnchoredBudgetChunk(input, inputPolicy, options = {}) {
+  const policy = validateBudgetPolicy(inputPolicy), before = validateAnchoredBudgetState(input, policy);
+  // The unchanged V1 reducer validates the complete row and idempotent replay.
+  // Its result is not sufficient admission because it cannot see this overlay.
+  let reduced;
+  try { reduced = reserveBudgetChunk(before.ledger, policy, options); }
+  catch (error) {
+    if (error?.code === 'BUDGET_ROLLING_CAP_EXHAUSTED') combinedAdmission(before, policy,
+      { maxStarts: options.maxStarts, requestClass: options.requestClass ?? 'normal' }, options.serverTime);
+    throw error;
+  }
+  if (reduced.replayed) return freeze({ state: before, reservation: reduced.reservation, replayed: true, productionAdmission: false });
+  assertCombinedAdmission(before, reduced.ledger, policy);
+  return freeze({ state: wrap(before, reduced.ledger, policy), reservation: reduced.reservation, replayed: false, productionAdmission: false });
 }
 
 export function budgetAnchorArtifactName(kind, { profile, owner: inputOwner, anchorRevision } = {}) {
@@ -106,10 +195,11 @@ function appendOwnerChecks(before, after, proofs, policy) {
 export function verifyAnchoredTransition(beforeInput, afterInput, inputPolicy, { operation = 'append', proof = null, serverTime } = {}) {
   const policy = validateBudgetPolicy(inputPolicy), before = validateAnchoredBudgetState(beforeInput, policy), after = validateAnchoredBudgetState(afterInput, policy);
   const at = clock(serverTime, policy, before.ledger.clock);
-  if (after.previousStateSha256 !== before.sha256 || !same(invariant(before.ledger), invariant(after.ledger))) fail('BUDGET_ANCHOR_STATE_CHAIN_INVALID');
+  if (after.previousStateSha256 !== before.sha256 || !sameStateInvariant(before, after)) fail('BUDGET_ANCHOR_STATE_CHAIN_INVALID');
   if (operation === 'append') {
     if (after.anchorRevision !== add(before.anchorRevision, 1) || after.compactionGeneration !== before.compactionGeneration) fail('BUDGET_ANCHOR_REVISION_INVALID');
     verifyBudgetLedgerTransition(before.ledger, after.ledger, policy);
+    assertCombinedAdmission(before, after.ledger, policy);
     appendOwnerChecks(before.ledger, after.ledger, appendProof(proof, before.ledger, policy, at), policy);
   } else if (operation === 'recovery') {
     validateRecoveryProof(proof);
@@ -200,7 +290,7 @@ export function recoverBudgetAnchorIntents(beforeInput, inputPolicy, { intents, 
   const unique = new Set(), reservations = clone(before.ledger.reservations), events = clone(before.ledger.events), addedChunkIds = [];
   let highWater = before.anchorRevision;
   for (const intent of validated) {
-    if (unique.has(intent.sha256) || intent.profile !== before.ledger.profile || !same(invariant(intent.beforeState.ledger), invariant(before.ledger))) fail('BUDGET_ANCHOR_RECOVERY_SCOPE_INVALID');
+    if (unique.has(intent.sha256) || intent.profile !== before.ledger.profile || !sameStateInvariant(intent.beforeState, before)) fail('BUDGET_ANCHOR_RECOVERY_SCOPE_INVALID');
     unique.add(intent.sha256); clock(at, policy, intent.observedAt); highWater = Math.max(highWater, intent.afterState.anchorRevision);
     // A completed producer prevents a late server acknowledgement from reviving
     // another physical worker. The immutable high-water jump also dominates a
@@ -220,7 +310,7 @@ export function recoverBudgetAnchorIntents(beforeInput, inputPolicy, { intents, 
   const state = wrap(before, ledger, policy, { revision: add(highWater, 1) });
   const proof = seal({ schemaVersion: 1, purpose: 'turn14-full-charge-intent-recovery', beforeStateSha256: before.sha256, afterStateSha256: state.sha256,
     sourceHighWaterRevision: highWater, intents: validated, terminalProofs: proofs, serverTime: at, addedChunkIds,
-    usageBefore: budgetUsage(before.ledger, policy, at), usageAfter: budgetUsage(ledger, policy, at) });
+    usageBefore: anchoredBudgetUsage(before, policy, at), usageAfter: anchoredBudgetUsage(state, policy, at) });
   return freeze({ state, proof, replayed: false, productionAdmission: false });
 }
 function validateCompactionProof(proof) {
@@ -242,9 +332,9 @@ export function compactAnchoredBudgetState(beforeInput, inputPolicy, { terminalP
     assertTerminalFor(proofs, e.owner, before.ledger.reservations, policy.clockSafetyMs); removedEventOwnerSha256s.push(budgetDigest(e.owner)); return false; });
   const ledger = withAccountingRows(before, policy, at, reservations, events, remainingActiveOwner(before.ledger, reservations, events));
   validateBudgetLedger(ledger, policy);
-  const beforeUsage = budgetUsage(before.ledger, policy, at), afterUsage = budgetUsage(ledger, policy, at);
-  if (!same(beforeUsage, afterUsage)) fail('BUDGET_ANCHOR_COMPACTION_CHANGED_USAGE');
   const state = wrap(before, ledger, policy, { compactionGeneration: add(before.compactionGeneration, 1) });
+  const beforeUsage = anchoredBudgetUsage(before, policy, at), afterUsage = anchoredBudgetUsage(state, policy, at);
+  if (!same(beforeUsage, afterUsage)) fail('BUDGET_ANCHOR_COMPACTION_CHANGED_USAGE');
   const proof = seal({ schemaVersion: 1, purpose: 'turn14-expired-terminal-tail-compaction', beforeStateSha256: before.sha256, afterStateSha256: state.sha256,
     terminalProofs: proofs, serverTime: at, removedChunkIds: remove, removedEventOwnerSha256s: removedEventOwnerSha256s.sort(), usageSha256: budgetDigest(beforeUsage) });
   return freeze({ state, proof, productionAdmission: false });
@@ -263,11 +353,11 @@ export function assertBudgetAnchorAuthority({ state: inputState, latestGrant: in
   let anchoredState = latestGrant?.state ?? (state.anchorRevision === 0 && state.sha256 === genesisStateSha256 ? state :
     validated.find(i => i.beforeState.anchorRevision === 0 && i.beforeState.sha256 === genesisStateSha256)?.beforeState);
   if (!anchoredState) fail('BUDGET_ANCHOR_EXPECTED_ANCHOR_MISSING');
-  if (!same(invariant(state.ledger), invariant(anchoredState.ledger))) fail('BUDGET_ANCHOR_AUTHORITY_SCOPE_INVALID');
+  if (!sameStateInvariant(state, anchoredState)) fail('BUDGET_ANCHOR_AUTHORITY_SCOPE_INVALID');
   if (latestGrant) clock(at, policy, latestGrant.observedAt);
   for (const intent of validated) {
     clock(at, policy, intent.observedAt);
-    if (intent.profile !== state.ledger.profile || !same(invariant(intent.beforeState.ledger), invariant(state.ledger))) fail('BUDGET_ANCHOR_AUTHORITY_SCOPE_INVALID');
+    if (intent.profile !== state.ledger.profile || !sameStateInvariant(intent.beforeState, state)) fail('BUDGET_ANCHOR_AUTHORITY_SCOPE_INVALID');
   }
   if (state.anchorRevision < anchoredState.anchorRevision || state.anchorRevision === anchoredState.anchorRevision && state.sha256 !== anchoredState.sha256)
     fail('BUDGET_ANCHOR_BRANCH_ROLLBACK', { anchoredState: clone(anchoredState) });
@@ -283,7 +373,7 @@ export function assertBudgetAnchorAuthority({ state: inputState, latestGrant: in
     const row = i.afterState.ledger.reservations.at(-1); return !anchoredState.ledger.reservations.some(r => r.chunkId === row.chunkId && same(r, row));
   });
   const highWaterRevision = Math.max(anchoredState.anchorRevision, state.anchorRevision, ...validated.map(i => i.afterState.anchorRevision));
-  const effectiveUsage = budgetUsage(anchoredState.ledger, policy, at);
+  const effectiveUsage = anchoredBudgetUsage(anchoredState, policy, at);
   let unresolvedChargeStarts = 0;
   for (const intent of unresolved) {
     if (intent.operation !== 'append' || intent.afterState.ledger.reservations.length !== intent.beforeState.ledger.reservations.length + 1) continue;

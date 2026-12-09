@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { actionsStoreFixture, NOW } from './fixtures/budget-actions-store-fixture.mjs';
 import { budgetDigest, reserveBudgetChunk } from '../src/turn14/budget-ledger-core.mjs';
-import { wrapAnchoredBudgetAppend, createBudgetAnchorIntent } from '../src/turn14/budget-anchor-core.mjs';
+import { wrapAnchoredBudgetAppend, createBudgetAnchorIntent, createAnchoredBudgetState } from '../src/turn14/budget-anchor-core.mjs';
 import { isBudgetArtifactAck } from '../src/turn14/budget-artifact-runtime.mjs';
 import { verifyActionsBudgetProducerHeader } from '../src/turn14/budget-actions-store.mjs';
 async function fixture(t,options){const f=await actionsStoreFixture(options);t.after(()=>f.cleanup());return f;}
@@ -152,8 +152,14 @@ test('exact pinned bootstrap source may have reviewed static imports before its 
 
 
 test('a pre-cutover-created worker that completes after cutover must authenticate instead of escaping the historical seed',async t=>{
- const f=await fixture(t),old=f.historical('900',{head_sha:f.run.head_sha,run_number:9,created_at:'2026-12-08T12:00:00Z',updated_at:'2026-12-09T12:00:30Z'});
+ const f=await fixture(t),old=f.historical('900',{head_sha:f.run.head_sha,run_number:9,created_at:'2026-12-08T12:00:00Z',updated_at:'2026-12-09T12:01:00Z'});
  const header=f.headerFor(old);header.sourcePolicy=f.gitFile('config/turn14-budget-policy.json',{...f.policy,enabled:false});f.headers.set('900',header);
  const store=await f.create();await rejects(store.reserve(1),'BUDGET_ACTIONS_PRODUCER_SOURCE_POLICY_INVALID');
  assert.equal(f.state().ledger.reservations.length,0);assert.equal(f.sdkCalls.length,0);
+});
+
+
+test('enabled Actions admission rejects a missing receipt pin or legacy null-overlay state before granting capacity',async t=>{
+ await t.test('missing pin',async t=>{const f=await fixture(t);f.hostConfig.activation.initialHistoricalDebtSha256=null;await rejects(f.create(),'BUDGET_ACTIONS_FACTORY_INVALID');assert.equal(f.sdkCalls.length,0);});
+ await t.test('null overlay',async t=>{const f=await fixture(t),legacy=createAnchoredBudgetState(f.initial.ledger,f.policy);f.setState(legacy);f.hostConfig.activation.initialAnchoredStateSha256=legacy.sha256;await rejects(f.create(),'BUDGET_ACTIONS_INITIAL_DEBT_REQUIRED');assert.equal(f.sdkCalls.length,0);});
 });

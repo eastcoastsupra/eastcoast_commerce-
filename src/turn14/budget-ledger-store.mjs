@@ -3,10 +3,12 @@ import { budgetDigest, budgetPolicySha256, validateBudgetPolicy, validateBudgetL
   reserveBudgetChunk, recordBudgetOwnerTerminal, verifyBudgetLedgerTransition } from './budget-ledger-core.mjs';
 import { createBudgetGitHistory } from './budget-git-history.mjs';
 import { createBudgetArtifactRuntime, isBudgetArtifactAck } from './budget-artifact-runtime.mjs';
+import {githubRatePause,githubRatePauseEvidence,githubRateObservation,GITHUB_PROVIDER_REST_HEADROOM} from './budget-github-rate.mjs';
 import { createBudgetProducerSourceLoader } from './budget-producer-source.mjs';
 
 const stores = new WeakSet();
-const denials = new WeakMap();
+const denials = new WeakMap(),bootstrapPauses=new WeakMap();
+export const budgetBootstrapPauseEvidence=error=>{const value=bootstrapPauses.get(error);return value?structuredClone(value):null;};
 const scopes = Object.freeze({ offroad: { repository: 'eastcoastsupra/East-Coast-Offroad', branch: 'eci-turn14-budget-offroad-v1' },
   commerce: { repository: 'eastcoastsupra/eastcoast_commerce-', branch: 'eci-turn14-budget-commerce-v1' } });
 const workflows = Object.freeze({ offroad: new Set(['bulk-intake.yml','bulk-drafts.yml','bulk-publication.yml','bulk-refresh.yml',
@@ -55,18 +57,39 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
       env.GITHUB_RUN_ATTEMPT !== '1' || !id(env.GITHUB_RUN_ID) || !sha(env.GITHUB_SHA) || !text(env.GITHUB_TOKEN) ||
       typeof fetcher !== 'function' || typeof monotonicNow !== 'function') fail('BUDGET_HOST_UNVERIFIED');
   const owner = Object.freeze({ runId: env.GITHUB_RUN_ID, headSha: env.GITHUB_SHA, runAttempt: 1, processNonce: randomBytes(16).toString('hex') });
-  let anchor = null, lastMonotonic = null, pending = null, stopped = null, gitHistory = null, issuedCapacity = false;
-  const verifiedCommits = new Map(), MAX_HISTORY_REVISIONS = 1000, MAX_LEDGER_BYTES = 750000;
+  let anchor = null, lastMonotonic = null, pending = null, stopped = null, gitHistory = null, issuedCapacity = false,apiStarts=0,ledgerWriteAttempted=false,ledgerCasAttempts=0,verifiedCurrentRun=null,verifiedDefinition=null,pendingBudgetAdmission=null,artifactRuntimeMetrics=null,rateFirst=null,rateLast=null,lowestRemaining=null;
+  const verifiedCommits = new Map(), immutableResponses=new Map(), MAX_HISTORY_REVISIONS = 1000, MAX_LEDGER_BYTES = 750000;
   const clock = () => { const n = monotonicNow(); if (!Number.isFinite(n) || n < 0 || lastMonotonic !== null && n < lastMonotonic) fail('BUDGET_MONOTONIC_CLOCK_INVALID'); lastMonotonic = n; return n; };
-  const nowInterval = () => {
+  // A stale projection is continuity evidence only. It is never usable
+  // physical-start authority until an authenticated bounded Date re-anchors it.
+  const projectClock = (allowStale=false,at=clock()) => {
     if (!anchor) fail('BUDGET_SERVER_CLOCK_REQUIRED');
-    const elapsed = Math.ceil(clock() - anchor.monotonic);
-    if (elapsed < 0 || elapsed > policy.maxGrantDurationMs) fail('BUDGET_CLOCK_ANCHOR_EXPIRED');
-    return { earliestMs: anchor.interval.earliestMs + elapsed, latestMs: anchor.interval.latestMs + elapsed };
+    const elapsed = Math.ceil(at - anchor.monotonic);
+    if (!Number.isSafeInteger(elapsed) || elapsed < 0) fail('BUDGET_MONOTONIC_CLOCK_INVALID');
+    if (!allowStale && elapsed > policy.maxGrantDurationMs) fail('BUDGET_CLOCK_ANCHOR_EXPIRED');
+    const earliestMs=anchor.interval.earliestMs+elapsed,latestMs=anchor.interval.latestMs+elapsed;
+    if(!Number.isSafeInteger(earliestMs)||!Number.isSafeInteger(latestMs))fail('BUDGET_GITHUB_CLOCK_UNVERIFIED');
+    return {earliestMs,latestMs};
   };
+  const nowInterval = () => projectClock(false);
+  const githubUsage=()=>{const a=artifactRuntimeMetrics?.()??{archiveDownloads:0,sdkUploadInvocations:0};return structuredClone({metadataRestStarts:apiStarts,archiveDownloads:a.archiveDownloads,githubRestStarts:apiStarts+a.archiveDownloads,ledgerCasAttempts,sdkUploadInvocations:a.sdkUploadInvocations,rateFirst,rateLast,lowestRemaining});};
+  function bootstrapPauseContext(error){
+    const rateProof=githubRatePauseEvidence(error);if(!rateProof)return;
+    const prefix=`${scope.repository}/.github/workflows/`,ref=env.GITHUB_WORKFLOW_REF;
+    const name=typeof ref==='string'&&ref.startsWith(prefix)&&ref.endsWith('@refs/heads/main')?ref.slice(prefix.length,-'@refs/heads/main'.length):null;
+    const workflowPath=verifiedCurrentRun?.path??(workflows[profile].has(name)?`.github/workflows/${name}`:null),workflowName=verifiedDefinition?.name??env.GITHUB_WORKFLOW;
+    if(!workflowPath||!text(workflowName))return;
+    bootstrapPauses.set(error,freeze({schemaVersion:1,policy,config,owner,noPriorGrantedCapacity:!issuedCapacity,ledgerMutationMayHaveOccurred:ledgerWriteAttempted,budgetLedgerReconciliationRequired:ledgerWriteAttempted||pendingBudgetAdmission!==null,budgetAdmission:pendingBudgetAdmission,
+      githubUsage:githubUsage(),provenance:{repository:scope.repository,ref:'refs/heads/main',workflowPath,workflowName,runId:owner.runId,runAttempt:1,headSha:owner.headSha},rateProof}));
+  }
   async function api(path, method = 'GET', body) {
     if (!path.startsWith(`/repos/${scope.repository}/`) || /[\r\n#]/u.test(path)) fail('BUDGET_GITHUB_ROUTE_REJECTED');
-    const started = clock(); let response;
+    // Only exact commit-addressed Git/Contents responses are immutable. Never
+    // cache main policy, branch CAS state, run status, Jobs or artifact lists.
+    const immutable=method==='GET'&&(new RegExp(`^/repos/${scope.repository}/contents/[^?]+\\?ref=[a-f0-9]{40}$`,'u').test(path)||
+      new RegExp(`^/repos/${scope.repository}/git/(?:commits/[a-f0-9]{40}|trees/[a-f0-9]{40}\\?recursive=1)$`,'u').test(path));
+    if(immutable&&immutableResponses.has(path))return structuredClone(immutableResponses.get(path));
+    const started = clock(); let response;apiStarts++;if(method==='PUT'){ledgerWriteAttempted=true;ledgerCasAttempts++;}
     try { response = await fetcher(`https://api.github.com${path}`, { method, headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`,
       accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(body ? { 'content-type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}), redirect: 'error', signal: AbortSignal.timeout(30000) }); }
@@ -75,27 +98,36 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
     if (!Number.isFinite(date) || duration > policy.maxClockIntervalMs - 2000 || Number(response.headers?.get?.('age') ?? 0) !== 0) fail('BUDGET_GITHUB_CLOCK_UNVERIFIED');
     const observed = { earliestMs: date - 1000, latestMs: date + 1000 + duration };
     if (observed.earliestMs < 0 || observed.latestMs - observed.earliestMs > policy.maxClockIntervalMs) fail('BUDGET_GITHUB_CLOCK_UNVERIFIED');
-    if (anchor) { const before = nowInterval();
+    if (anchor) { const before = projectClock(true,ended);
       if (observed.latestMs < before.earliestMs || observed.earliestMs > before.latestMs + policy.clockSafetyMs) fail('BUDGET_GITHUB_CLOCK_DISCONTINUITY');
       observed.earliestMs = Math.max(observed.earliestMs, before.earliestMs);
       observed.latestMs = Math.max(observed.latestMs, before.latestMs);
     }
     anchor = { monotonic: ended, interval: observed };
+    rateLast=githubRateObservation(response,observed);rateFirst??=rateLast;if(rateLast.remaining!==null)lowestRemaining=lowestRemaining===null?rateLast.remaining:Math.min(lowestRemaining,rateLast.remaining);
+    const quotaPause=githubRatePause(response,{method,path,serverClock:observed,clockSafetyMs:policy.clockSafetyMs,reserveRemaining:apiStarts===1?GITHUB_PROVIDER_REST_HEADROOM:0});
+    if(quotaPause){bootstrapPauseContext(quotaPause);await response.body?.cancel?.().catch(()=>{});throw quotaPause;}
     let value; try { value = await response.json(); } catch { fail(method === 'PUT' ? 'BUDGET_CAS_RESPONSE_UNKNOWN' : 'BUDGET_GITHUB_JSON_INVALID'); }
     if (!response.ok) fail(response.status === 409 || response.status === 422 ? 'BUDGET_CAS_CONFLICT' : 'BUDGET_GITHUB_REJECTED', { status: response.status });
-    return value;
+    if(immutable)immutableResponses.set(path,structuredClone(value));return value;
   }
   async function runMetadata(runId = owner.runId) {
     const r = await api(`/repos/${scope.repository}/actions/runs/${runId}`);
     if (String(r.id) !== runId || r.repository?.full_name !== scope.repository || r.head_branch !== 'main' || r.run_attempt !== 1 ||
         !['workflow_dispatch','schedule','push'].includes(r.event) || !sha(r.head_sha) || !Number.isSafeInteger(r.workflow_id) ||
         !workflows[profile].has(r.path?.replace(/^\.github\/workflows\//u,''))) fail('BUDGET_RUN_METADATA_UNVERIFIED');
-    return r;
+    if(runId===owner.runId)verifiedCurrentRun=r;return r;
+  }
+  async function refreshClock(){
+    const current=await runMetadata();
+    if(current.status!=='in_progress'||current.conclusion!==null||current.head_sha!==owner.headSha)fail('BUDGET_RUN_NOT_ACTIVE');
+    return nowInterval();
   }
   const run = await runMetadata();
   if (run.status !== 'in_progress' || run.conclusion !== null || run.head_sha !== owner.headSha) fail('BUDGET_RUN_METADATA_UNVERIFIED');
   const definition = await api(`/repos/${scope.repository}/actions/workflows/${run.path.split('/').at(-1)}`);
   if (definition.id !== run.workflow_id || definition.path !== run.path || definition.name !== env.GITHUB_WORKFLOW || definition.state !== 'active') fail('BUDGET_WORKFLOW_UNVERIFIED');
+  verifiedDefinition=definition;
   async function sourceConfig(name, ref) {
     const file = await api(`/repos/${scope.repository}/contents/config/${name}.json?ref=${ref}`);
     if (file.type !== 'file' || file.encoding !== 'base64' || !sha(file.sha) || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > 100000 || typeof file.content !== 'string') fail('BUDGET_SOURCE_CONFIG_UNVERIFIED');
@@ -110,15 +142,16 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
   const requestClass = profile === 'offroad' && run.path === '.github/workflows/bulk-intake.yml' ? 'discovery' : 'normal';
   if(config.authorityMode==='immutable-actions-highwater-v1') {
     const artifactRuntime=await createBudgetArtifactRuntime({env,repository:scope.repository,profile,policy,hostConfig:config,fetcher,
-      artifactClientFactory,...(artifactRunCommand?{runCommand:artifactRunCommand}:{})});
+      artifactClientFactory,githubGet:path=>api(path),...(artifactRunCommand?{runCommand:artifactRunCommand}:{})});
+    artifactRuntimeMetrics=artifactRuntime.metrics;
     const loadProducerHeader=createBudgetProducerSourceLoader({profile,repository:scope.repository,api});
     const verifyCurrentPolicy=async()=>({policyFile:await api(`/repos/${scope.repository}/contents/config/turn14-budget-policy.json?ref=main`),
       hostFile:await api(`/repos/${scope.repository}/contents/config/turn14-budget-host.json?ref=main`)});
     const {createAnchoredBudgetStoreImplementation}=await import('./budget-actions-store.mjs');
     const impl=await createAnchoredBudgetStoreImplementation({policy,profile,config,scope,owner,run,definition,api,clock:{nowInterval},
-      artifactRuntime,loadProducerHeader,verifyCurrentPolicy,requestClass,fail});
+      artifactRuntime,loadProducerHeader,verifyCurrentPolicy,requestClass,onBudgetIntent:value=>{pendingBudgetAdmission=freeze(structuredClone(value));},fail});
     let issued=false,stoppedError=null;
-    const store=Object.freeze({...impl,owner,policy,profile,requestClass,config,nowInterval,
+    const store=Object.freeze({...impl,owner,policy,profile,requestClass,config,nowInterval,refreshClock,githubUsage,
       provenance:freeze({repository:scope.repository,ref:'refs/heads/main',workflowPath:run.path,workflowName:definition.name,
         runId:owner.runId,runAttempt:1,headSha:owner.headSha}),
       async reserve(maxStarts) {
@@ -127,10 +160,11 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
           const result=await impl.reserve(maxStarts),row=result?.reservation;
           if(!isBudgetArtifactAck(result?.grantAck)||budgetDigest(row?.owner)!==budgetDigest(owner)||row.maxStarts!==maxStarts||
             !hash(result.ledgerSha256)||!hash(result.anchoredStateSha256))fail('BUDGET_ACTIONS_GRANT_ACK_REQUIRED');
-          issued=true;return freeze(structuredClone({...result,grantAck:undefined}));
+          issued=true;issuedCapacity=true;return freeze(structuredClone({...result,grantAck:undefined}));
         }catch(error){
           stoppedError=error instanceof BudgetAdmissionError?error:new BudgetAdmissionError(error.code||'BUDGET_ADMISSION_STOPPED',
             Object.fromEntries(['window','used','limit','fullLimit','requestClass','retryNotBeforeMs'].filter(k=>['string','number'].includes(typeof error[k])).map(k=>[k,error[k]])));
+          if(bootstrapPauses.has(error))bootstrapPauses.set(stoppedError,bootstrapPauses.get(error));
           denials.set(stoppedError,{store,evidence:{requestedStarts:maxStarts,noPriorGrantedCapacity:!issued,code:stoppedError.code}});throw stoppedError;
         }
       }
@@ -212,7 +246,7 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
   }
   const initial = await read();
   let serialized = Promise.resolve();
-  const store = Object.freeze({ owner, policy, profile, requestClass, config, nowInterval,
+  const store = Object.freeze({ owner, policy, profile, requestClass, config, nowInterval, refreshClock, githubUsage,
     provenance: freeze({ repository: scope.repository, ref: 'refs/heads/main', workflowPath: run.path,
       workflowName: definition.name, runId: owner.runId, runAttempt: 1, headSha: owner.headSha }),
     async reserve(maxStarts) {
@@ -245,6 +279,7 @@ export async function createBudgetLedgerStore({ policy: inputPolicy, profile, ho
         pending = null; issuedCapacity=true; return freeze({ reservation: structuredClone(match), ledgerSha256: actual.ledger.sha256, reconciledResponse: false });
       }).catch(error => { stopped = error instanceof BudgetAdmissionError ? error : new BudgetAdmissionError(error.code || 'BUDGET_ADMISSION_STOPPED',
         Object.fromEntries(['window','used','limit','fullLimit','requestClass','retryNotBeforeMs'].filter(k=>['string','number'].includes(typeof error[k])).map(k=>[k,error[k]])));
+        if(bootstrapPauses.has(error))bootstrapPauses.set(stopped,bootstrapPauses.get(error));
         denials.set(stopped,{store,evidence:{requestedStarts:maxStarts,noPriorGrantedCapacity:!issuedCapacity,code:stopped.code}});throw stopped; });
       serialized = task.catch(()=>{}); return task;
     },

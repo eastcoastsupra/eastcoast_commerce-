@@ -64,7 +64,7 @@ export async function artifactRuntimeFixture({profile='offroad'}={}){
   const artifactClientFactory=async value=>{factoryCalls.push(value);return{async uploadArtifact(n,files,directory,options){
     const bytes=await readFile(files[0],'utf8');sdkCalls.push({name:n,files,directory,options,bytes,fileMode:(await stat(files[0])).mode&0o777,directoryMode:(await stat(directory)).mode&0o777});
     const fail=failures.shift();if(fail==='before')throw Error('synthetic-gh-credential MUST NOT LEAK');
-    const a=commit(n,files[0].split('/').at(-1),bytes);
+    const a=commit(n,files[0].split('/').at(-1),bytes,{runId:env.GITHUB_RUN_ID});
     if(fail==='duplicate')artifacts.push({...a,id:nextId++});
     if(fail==='after')throw Error('synthetic-actions-credential MUST NOT LEAK');
     const ack={id:a.id,size:a.size_in_bytes,digest:sha256(archives.get(a.id))};return ackPatch?ackPatch(ack):ack;

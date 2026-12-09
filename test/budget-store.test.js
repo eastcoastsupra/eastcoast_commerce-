@@ -151,9 +151,12 @@ test('the synchronous gate rejects missing prepare, tight spacing, unlicensed or
   assert.equal(session.snapshot().physicalStarts, 1);
 });
 
-test('expired clock anchors, UTC jumps, invalid cached Date and monotonic regression stop rather than catch up', async () => {
-  const f = budgetStoreFixture(), value = await f.create(); f.advance(f.policy.maxGrantDurationMs + 1);
-  await assert.rejects(() => value.session.prepareAttempt(attempt()), { code: 'BUDGET_CLOCK_ANCHOR_EXPIRED' });
+test('stale clock authority blocks consumption until authenticated renewal; discontinuities and invalid clocks still stop', async () => {
+  const f = budgetStoreFixture(), value = await f.create(); f.advance(f.policy.maxGrantDurationMs + 10000);
+  assert.throws(()=>value.store.nowInterval(),{code:'BUDGET_CLOCK_ANCHOR_EXPIRED'});
+  assert.throws(()=>value.session.consumeNow(attempt()),{code:'BUDGET_CLOCK_ANCHOR_EXPIRED'});
+  await value.session.prepareAttempt(attempt());assert.equal(f.ledger().reservations.length,2);
+  value.session.consumeNow(attempt());assert.equal(value.session.snapshot().physicalStarts,1);
   const g = budgetStoreFixture(), store = await g.createStore(); g.jumpUtc(60000);
   await assert.rejects(() => store.reserve(200), { code: 'BUDGET_GITHUB_CLOCK_DISCONTINUITY' }); assert.equal(g.counts().puts, 0);
   const h = budgetStoreFixture(); h.patchHeader('age', '30');

@@ -1,19 +1,21 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { artifactRuntimeFixture } from './budget-artifact-runtime-fixture.mjs';
-import { createBudgetLedger, budgetPolicySha256 } from '../../src/turn14/budget-ledger-core.mjs';
-import { createAnchoredBudgetState } from '../../src/turn14/budget-anchor-core.mjs';
+import { createBudgetLedger, budgetPolicySha256, budgetDigest } from '../../src/turn14/budget-ledger-core.mjs';
+import { createAnchoredBudgetState, createInitialHistoricalDebt } from '../../src/turn14/budget-anchor-core.mjs';
 import { createAnchoredBudgetStoreImplementation, ACTIONS_BUDGET_PROVIDER_WORKFLOWS } from '../../src/turn14/budget-actions-store.mjs';
 import { BUDGET_PROVIDER_ENTRIES, BUDGET_RUNTIME_FILES } from '../../src/turn14/budget-producer-source.mjs';
 export const NOW=Date.parse('2026-12-09T12:01:00Z');
 const copy=v=>structuredClone(v),sha=b=>createHash('sha256').update(b).digest('hex');
 export function gitFile(path,value){const bytes=Buffer.from(typeof value==='string'?value:JSON.stringify(value)+'\n');return{path,type:'file',encoding:'base64',size:bytes.length,content:bytes.toString('base64'),sha:createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')};}
-export async function actionsStoreFixture({seedHour=100,seedDay=100}={}){
+export async function actionsStoreFixture({seedHour=100,seedDay=100,historicalBuckets=[]}={}){
   const f=await artifactRuntimeFixture(),profile='offroad',repository=f.repository,policy=f.policy;
   let time=NOW,nonce='c'.repeat(32),file,casMode=null;const calls=[],headers=new Map();
-  const initial=createAnchoredBudgetState(createBudgetLedger(policy,{profile,serverTime:{earliestMs:time,latestMs:time+1000},seed:{kind:'historical-upper-bound',reference:'SYNTHETIC nonzero usage evidence',sourceSha256:'e'.repeat(64),latestPossibleStartMs:time+1000,hour:seedHour,day:seedDay}}),policy);
+  const ledger=createBudgetLedger(policy,{profile,serverTime:{earliestMs:time,latestMs:time+1000},seed:{kind:'historical-upper-bound',reference:'SYNTHETIC nonzero usage evidence',sourceSha256:'e'.repeat(64),latestPossibleStartMs:time+1000,hour:seedHour,day:seedDay}});
+  const debt=createInitialHistoricalDebt({schemaVersion:1,purpose:'turn14-initial-historical-debt',profile,repository,policySha256:budgetPolicySha256(policy),cutover:{earliestMs:time,latestMs:time+1000},residualSeedSha256:budgetDigest(ledger.seed),evidenceSha256:ledger.seed.sourceSha256,buckets:historicalBuckets},ledger,policy);
+  const initial=createAnchoredBudgetState(ledger,policy,{initialHistoricalDebt:debt});
   Object.assign(f.hostConfig,{authorityMode:'immutable-actions-highwater-v1',ledger:{branch:'eci-turn14-budget-offroad-v1',path:'budget/ledger.json'}});
-  Object.assign(f.hostConfig.activation,{policySha256:budgetPolicySha256(policy),genesisLedgerSha256:initial.ledger.genesisSha256,initialAnchoredStateSha256:initial.sha256,notBeforeMs:NOW-120000});
+  Object.assign(f.hostConfig.activation,{policySha256:budgetPolicySha256(policy),genesisLedgerSha256:initial.ledger.genesisSha256,initialAnchoredStateSha256:initial.sha256,initialHistoricalDebtSha256:debt.sha256,notBeforeMs:NOW});
   file=gitFile('budget/ledger.json',initial);
   const definitions=new Map(ACTIONS_BUDGET_PROVIDER_WORKFLOWS.offroad.map((name,n)=>{const path=`.github/workflows/${name}`;return[path,path===f.run.path?f.definition:{id:200+n,name:`SYNTHETIC ${name}`,path,state:'active'}];}));
   function headerFor(r){

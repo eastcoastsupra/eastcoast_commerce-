@@ -19,7 +19,8 @@
     "reviewedReference": null,
     "notBeforeMs": null,
     "legacyRuntimeTransitionReference": null,
-    "initialAnchoredStateSha256": null
+    "initialAnchoredStateSha256": null,
+    "initialHistoricalDebtSha256": null
   },
   "deploymentBlockers": [
     "review-nonzero-initial-known-rolling-liability-and-source-clock",

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { isBudgetArtifactRuntime, isBudgetArtifactAck } from './budget-artifact-runtime.mjs';
-import { BUDGET_PROVIDER_ENTRIES, BUDGET_RUNTIME_FILES } from './budget-producer-source.mjs';
-import { budgetDigest, budgetPolicySha256, validateBudgetPolicy, reserveBudgetChunk, recordBudgetOwnerTerminal } from './budget-ledger-core.mjs';
-import { validateAnchoredBudgetState, wrapAnchoredBudgetAppend, createBudgetAnchorIntent, validateBudgetAnchorIntent,
+import { BUDGET_PROVIDER_ENTRIES, BUDGET_RUNTIME_FILES, validateBudgetSourceTree, decodeBudgetTreeSourceFile } from './budget-producer-source.mjs';
+import { validateBudgetInitializerPause, budgetInitializerPauseArtifactName } from './budget-initializer-pause.mjs';
+import { budgetDigest, budgetPolicySha256, validateBudgetPolicy, recordBudgetOwnerTerminal } from './budget-ledger-core.mjs';
+import { validateAnchoredBudgetState, reserveAnchoredBudgetChunk, createBudgetAnchorIntent, validateBudgetAnchorIntent,
   createBudgetGrantAnchor, validateBudgetGrantAnchor, assertBudgetAnchorAuthority, recoverBudgetAnchorIntents,
   compactAnchoredBudgetState, budgetAnchorArtifactName } from './budget-anchor-core.mjs';
 
@@ -77,16 +78,23 @@ export function verifyActionsBudgetProducerHeader(header,{profile,policy,config,
   if(validateBudgetPolicy(p).enabled!==true||budgetPolicySha256(p)!==budgetPolicySha256(policy)||h.enabled!==true||h.profile!==profile||
     h.authorityMode!=='immutable-actions-highwater-v1'||h.scopeMode!=='two-known-repositories-only'||h.globalAccountBudgetVerified!==false||h.externalTraffic!=='unverified'||
     !same(h.ledger,config.ledger)||!same(h.activation,config.activation))fail('BUDGET_ACTIONS_PRODUCER_SOURCE_POLICY_INVALID');
+  const tree=header.sourceTree;
+  if(tree!==undefined){try{validateBudgetSourceTree(tree,{headSha:r.head_sha,repository});}catch{fail('BUDGET_ACTIONS_SOURCE_TREE_INVALID');}}
+  const criticalBytes=(file,path,expectedSha256,code)=>{
+    if(tree!==undefined){try{return decodeBudgetTreeSourceFile(file,path,{sourceTree:tree,headSha:r.head_sha,repository,expectedSha256}).bytes;}catch{fail(code);}}
+    // Explicit backward raw-Contents evidence. New loaders never emit this for
+    // code, and typed tree bytes cannot downgrade when their proof is missing.
+    if(file?.path!==path||!hash(expectedSha256))fail(code);const bytes=sourceBytes(file,fail);if(rawSha(bytes)!==expectedSha256)fail(code);return bytes;
+  };
   const requiredRuntime=[...BUDGET_RUNTIME_FILES.shared,...BUDGET_RUNTIME_FILES[profile]];
   if(!object(header.runtimeFiles)||Object.keys(header.runtimeFiles).sort().join(',')!==[...requiredRuntime].sort().join(','))fail('BUDGET_ACTIONS_RUNTIME_REQUIRED');
-  for(const [path,row]of Object.entries(header.runtimeFiles))if(row?.file?.path!==path||!hash(row.expectedSha256)||rawSha(sourceBytes(row.file,fail))!==row.expectedSha256)fail('BUDGET_ACTIONS_RUNTIME_INVALID');
+  for(const [path,row]of Object.entries(header.runtimeFiles))criticalBytes(row?.file,path,row?.expectedSha256,'BUDGET_ACTIONS_RUNTIME_INVALID');
   const entries=BUDGET_PROVIDER_ENTRIES[profile][r.path.split('/').at(-1)],entrySources=header.entrySources;
   if(!object(entrySources)||Object.keys(entrySources).sort().join(',')!==[...entries].sort().join(',')||!object(header.entryExpectedSha256)||Object.keys(header.entryExpectedSha256).sort().join(',')!==[...entries].sort().join(','))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');
-  for(const path of entries){const entry=new TextDecoder('utf-8',{fatal:true}).decode(sourceBytes(entrySources[path],fail));
+  for(const path of entries){const entry=new TextDecoder('utf-8',{fatal:true}).decode(criticalBytes(entrySources[path],path,header.entryExpectedSha256[path],'BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID'));
     const initialize=profile==='offroad'?'initializeOffroadBudget':'initializeCommerceBudgetHost';
-    if(!hash(header.entryExpectedSha256[path])||rawSha(sourceBytes(entrySources[path],fail))!==header.entryExpectedSha256[path]||entrySources[path].path!==path||!entry.split(/\r?\n/u).some(line=>line.startsWith(`import { ${initialize}`))||!entry.includes(`await ${initialize}(`))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');}
-  const workflow=new TextDecoder('utf-8',{fatal:true}).decode(sourceBytes(header.workflowSource,fail));
-  if(!hash(header.workflowExpectedSha256)||rawSha(sourceBytes(header.workflowSource,fail))!==header.workflowExpectedSha256||header.workflowSource.path!==r.path)fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');
+    if(!entry.split(/\r?\n/u).some(line=>line.startsWith(`import { ${initialize}`))||!entry.includes(`await ${initialize}(`))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');}
+  const workflow=new TextDecoder('utf-8',{fatal:true}).decode(criticalBytes(header.workflowSource,r.path,header.workflowExpectedSha256,'BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID'));
   const sections=workflow.split(/(?=^      - )/mu).slice(1),named=section=>/^      - name: ([^\n]+)$/mu.exec(section)?.[1].trim();
   const sdk=sections.filter(s=>named(s)==='Prepare immutable physical budget artifact runtime');
   if(sdk.length!==1||!sdk[0].includes('@actions/artifact@2.3.2'))fail('BUDGET_ACTIONS_BOOTSTRAP_SOURCE_INVALID');
@@ -129,6 +137,13 @@ export function verifyActionsBudgetProducerHeader(header,{profile,policy,config,
 
 const sealed=value=>{const result=clone(value);delete result.sha256;return{...result,sha256:budgetDigest(result)};};
 const hostedPurpose={genesis:'hosted-budget-genesis',intent:'hosted-budget-intent',grant:'hosted-budget-grant',checkpoint:'hosted-budget-checkpoint'};
+function pinnedState(input,policy,profile,config,fail){
+  const state=validateAnchoredBudgetState(input,policy,{expectedLedgerGenesisSha256:config.activation.genesisLedgerSha256}),debt=state.initialHistoricalDebt;
+  if(!debt||!hash(config.activation.initialHistoricalDebtSha256)||debt.sha256!==config.activation.initialHistoricalDebtSha256||
+    debt.evidenceSha256!==config.activation.initialUsageEvidenceSha256||state.ledger.seed.sourceSha256!==debt.evidenceSha256||
+    state.ledger.profile!==profile||config.activation.notBeforeMs!==debt.cutover.earliestMs)fail('BUDGET_ACTIONS_INITIAL_DEBT_REQUIRED');
+  return state;
+}
 function validateHosted(record,{policy,profile,config,paths,fail}){
   const w=record.body,p=w?.provenance;
   if(!object(w)||Object.keys(w).sort().join(',')!==['schemaVersion','purpose','stateKind','provenance','payload','history','previousAnchorRef','sha256'].sort().join(',')||
@@ -140,20 +155,21 @@ function validateHosted(record,{policy,profile,config,paths,fail}){
   reference(w.previousAnchorRef,fail);validateHistory(w.history,paths,fail);
   let revision;
   if(w.stateKind==='genesis'){
-    const state=validateAnchoredBudgetState(w.payload,policy);
+    const state=pinnedState(w.payload,policy,profile,config,fail);
     if(state.anchorRevision!==0||state.sha256!==config.activation.initialAnchoredStateSha256||w.previousAnchorRef!==null)fail('BUDGET_ACTIONS_GENESIS_INVALID');revision=0;
   }else if(w.purpose==='hosted-budget-no-capacity'){
-    const d=w.payload,state=validateAnchoredBudgetState(d?.state,policy,{expectedLedgerGenesisSha256:config.activation.genesisLedgerSha256});
+    const d=w.payload,state=pinnedState(d?.state,policy,profile,config,fail);
     if(state.ledger.profile!==profile||w.previousAnchorRef===null)fail('BUDGET_ACTIONS_DENIAL_INVALID');
     if(!same(d.owner,owner)||!integer(d.requestedStarts)||d.requestedStarts<1||d.requestedStarts>policy.maxChunkStarts||!['normal','discovery'].includes(d.requestClass)||
       d.scope!=='process-no-additional-capacity'||d.requestClass!==(profile==='offroad'&&record.run.path==='.github/workflows/bulk-intake.yml'?'discovery':'normal')||d.consumableReservation!==null||typeof d.noPriorGrantedCapacity!=='boolean'||!['hour','day'].includes(d.window)||!integer(d.used)||!integer(d.limit)||!integer(d.fullLimit)||!integer(d.retryNotBeforeMs))fail('BUDGET_ACTIONS_DENIAL_INVALID');
     const at=d.observedAt;let denial;
-    try{reserveBudgetChunk(state.ledger,policy,{owner,chunkId:`r${owner.runId}-${owner.processNonce}-${state.anchorRevision+1}`,maxStarts:d.requestedStarts,requestClass:d.requestClass,serverTime:at,
+    try{reserveAnchoredBudgetChunk(state,policy,{owner,chunkId:`r${owner.runId}-${owner.processNonce}-${state.anchorRevision+1}`,maxStarts:d.requestedStarts,requestClass:d.requestClass,serverTime:at,
       notBeforeMs:at.latestMs+policy.clockSafetyMs,notAfterMs:at.latestMs+policy.clockSafetyMs+policy.maxGrantDurationMs});}catch(error){denial=error;}
     if(denial?.code!=='BUDGET_ROLLING_CAP_EXHAUSTED'||['window','used','limit','fullLimit','retryNotBeforeMs'].some(k=>denial[k]!==d[k])||
       d.noPriorGrantedCapacity!==!state.ledger.reservations.some(r=>same(r.owner,owner)))fail('BUDGET_ACTIONS_DENIAL_INVALID');revision=state.anchorRevision+1;
   }else{
     const value=w.stateKind==='intent'?validateBudgetAnchorIntent(w.payload,policy):validateBudgetGrantAnchor(w.payload,policy);
+    pinnedState(w.stateKind==='intent'?value.beforeState:value.state,policy,profile,config,fail);if(w.stateKind==='intent')pinnedState(value.afterState,policy,profile,config,fail);
     if(!same(value.owner,owner)||value.genesisStateSha256!==config.activation.initialAnchoredStateSha256||value.profile!==profile)fail('BUDGET_ACTIONS_PAYLOAD_SCOPE_INVALID');
     revision=w.stateKind==='intent'?value.afterState.anchorRevision:value.anchorRevision;
     if(w.stateKind!=='intent'&&(value.consumableReservation!==null)!==(w.stateKind==='grant'))fail('BUDGET_ACTIONS_PAYLOAD_SCOPE_INVALID');
@@ -166,10 +182,10 @@ function validateHosted(record,{policy,profile,config,paths,fail}){
  * branch is only a SHA-CAS cache. This implementation never registers itself
  * as a request capability, and no boolean supplied by a caller grants starts. */
 export async function createAnchoredBudgetStoreImplementation({policy:inputPolicy,profile,config,scope,owner:inputOwner,run,definition,api,clock,
-  artifactRuntime,loadProducerHeader,verifyCurrentPolicy,requestClass,fail=defaultFail}={}){
+  artifactRuntime,loadProducerHeader,verifyCurrentPolicy,requestClass,onBudgetIntent=null,fail=defaultFail}={}){
   const policy=validateBudgetPolicy(inputPolicy),owner=ownerValue(inputOwner,fail),repository=PROFILES[profile];
   if(policy.enabled!==true||config?.enabled!==true||config.authorityMode!=='immutable-actions-highwater-v1'||!hash(config.activation?.initialAnchoredStateSha256)||
-    !hash(config.activation.genesisLedgerSha256)||scope?.repository!==repository||scope.branch!==config.ledger?.branch||typeof api!=='function'||
+    !hash(config.activation.genesisLedgerSha256)||!hash(config.activation.initialHistoricalDebtSha256)||scope?.repository!==repository||scope.branch!==config.ledger?.branch||typeof api!=='function'||
     typeof clock?.nowInterval!=='function'||!isBudgetArtifactRuntime(artifactRuntime)||typeof loadProducerHeader!=='function'||typeof verifyCurrentPolicy!=='function'||
     !['normal','discovery'].includes(requestClass))fail('BUDGET_ACTIONS_FACTORY_INVALID');
   const paths=ACTIONS_BUDGET_PROVIDER_WORKFLOWS[profile].map(p=>`.github/workflows/${p}`),headers=new Map(),definitions=new Map();
@@ -190,7 +206,7 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
       !same(h.activation,config.activation)||!same(h.ledger,config.ledger))fail('BUDGET_ACTIONS_CURRENT_POLICY_CHANGED');
   }
   async function branch(){
-    const file=await api(`${filePath}?ref=${scope.branch}`),state=validateAnchoredBudgetState(sourceJson(file,fail),policy,{expectedLedgerGenesisSha256:config.activation.genesisLedgerSha256});
+    const file=await api(`${filePath}?ref=${scope.branch}`),state=pinnedState(sourceJson(file,fail),policy,profile,config,fail);
     if(file.path!==config.ledger.path||state.ledger.profile!==profile)fail('BUDGET_ACTIONS_BRANCH_INVALID');return{file,state};
   }
   async function list(path,key,maxPages=100){
@@ -275,7 +291,7 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
       history={workflowWatermarks:{},pendingProducerRuns:[],unresolvedIntents:[],terminalProofs:[]};
     }
     const carriedRows=latest?carried(history):{intents:[],terminals:[]},allIntents=new Map(carriedRows.intents.map(i=>[i.sha256,i])),witnesses=new Map((history.unresolvedIntents??[]).map(w=>[w.payload.sha256,w]));
-    const discoveredAnchors=[],terminalRows=new Map(carriedRows.terminals.map(t=>[`${t.proof.runId}:${t.proof.headSha}`,t])),runs=new Map(),resolvedIntents=new Set(latest?[latest.body.payload.intentSha256]:[]);
+    const discoveredAnchors=[],terminalRows=new Map(carriedRows.terminals.map(t=>[`${t.proof.runId}:${t.proof.headSha}`,t])),runs=new Map(),resolvedIntents=new Set(latest?[latest.body.payload.intentSha256]:[]),zeroProviderRuns=new Set(),zeroPauseArtifacts=new Set();
     for(const path of paths){
       const name=path.split('/').at(-1);if(!definitions.has(path))definitions.set(path,await api(`${base}/actions/workflows/${name}`));
       const d=definitions.get(path),old=history.workflowWatermarks[path];if(d.path!==path||!Number.isSafeInteger(d.id)||d.id<1||d.state!=='active'||old&&old.workflowId!==d.id)fail('BUDGET_ACTIONS_HISTORY_DEFINITION_CHANGED');
@@ -294,10 +310,26 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
       const h=await header(String(r.id)),unfinished=r.status!=='completed'||String(r.id)===owner.runId;
       if(unfinished)history.pendingProducerRuns.push({runId:String(r.id),workflowPath:r.path,runNumber:r.run_number,headSha:r.head_sha,runAttempt:1});
       if(['queued','pending','waiting','requested'].includes(h.run.status))continue;
-      const metadata=await list(`${base}/actions/runs/${r.id}/artifacts`,'artifacts',2),owned=metadata.filter(a=>a.name?.startsWith(`eci-t14-${profile}-`)),records=[];
+      const metadata=await list(`${base}/actions/runs/${r.id}/artifacts`,'artifacts',2),pauseName=budgetInitializerPauseArtifactName(profile,String(r.id)),pauses=metadata.filter(a=>a.name===pauseName),owned=metadata.filter(a=>a.name?.startsWith(`eci-t14-${profile}-`)&&a.name!==pauseName),records=[];
+      if(pauses.length>1)fail('BUDGET_ACTIONS_INITIALIZER_PAUSE_AMBIGUOUS');
+      let initializerPause=null;
+      if(pauses.length){
+        if(typeof artifactRuntime.readInitializerPause!=='function')fail('BUDGET_ACTIONS_INITIALIZER_PAUSE_UNVERIFIED');
+        const receipt=await artifactRuntime.readInitializerPause({runId:String(r.id),artifactId:String(pauses[0].id)});
+        if(receipt.artifact.id!==pauses[0].id||receipt.artifact.name!==pauseName||Object.keys(receipt.files??{}).join(',')!=='github-control-pause.json')fail('BUDGET_ACTIONS_INITIALIZER_PAUSE_UNVERIFIED');
+        let value;try{value=JSON.parse(receipt.files['github-control-pause.json']);}catch{fail('BUDGET_ACTIONS_INITIALIZER_PAUSE_UNVERIFIED');}
+        initializerPause=validateBudgetInitializerPause(value,{header:h,policy,config,profile,expectedRunId:String(r.id),now:new Date(clock.nowInterval().latestMs)});
+      }
       for(const a of owned)records.push(await readArtifact(a));
       if(h.accountingPhase==='provider-not-started'&&owned.length)fail('BUDGET_ACTIONS_SKIPPED_PRODUCER_HAS_ARTIFACTS');
-      if(!records.some(q=>q.body.stateKind==='intent'||q.body.stateKind==='grant'||q.body.purpose==='hosted-budget-no-capacity')&&String(r.id)!==owner.runId&&h.accountingPhase!=='provider-not-started')fail('BUDGET_ACTIONS_PRODUCER_ACCOUNTING_MISSING');
+      if(initializerPause?.classification==='zero-provider-before-initializer'){
+        // This is a whole-run zero proof only if no process in that run ever
+        // reached an INTENT, GRANT or accounting checkpoint. A genuine zero
+        // session for one nonce cannot erase another nonce's liability.
+        if(records.some(q=>q.body.stateKind!=='genesis'||q.body.provenance.processNonce!==initializerPause.owner.processNonce))fail('BUDGET_ACTIONS_INITIALIZER_PAUSE_CONFLICT');
+        zeroProviderRuns.add(String(r.id));zeroPauseArtifacts.add(String(pauses[0].id));
+      }
+      if(!records.some(q=>q.body.stateKind==='intent'||q.body.stateKind==='grant'||q.body.purpose==='hosted-budget-no-capacity')&&String(r.id)!==owner.runId&&h.accountingPhase!=='provider-not-started'&&!zeroProviderRuns.has(String(r.id)))fail('BUDGET_ACTIONS_PRODUCER_ACCOUNTING_MISSING');
       for(const record of records){const w=record.body;
         if(w.stateKind==='intent'){const value=w.payload;allIntents.set(value.sha256,value);witnesses.set(value.sha256,{reference:refFor(record),payload:clone(value),payloadSha256:budgetDigest(value),provenance:clone(w.provenance)});}
         else if(w.purpose==='hosted-budget-no-capacity'){
@@ -313,8 +345,8 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
     }
     if(!latest&&observed.state.anchorRevision!==0&&!allIntents.size)fail('BUDGET_ACTIONS_EXPECTED_ANCHOR_MISSING');
     if(!latest&&!genesis){
-      if(matching.length||allIntents.size||observed.state.anchorRevision!==0||observed.state.sha256!==genesisSha)fail('BUDGET_ACTIONS_GENESIS_WITH_PRIOR_PRODUCERS');
-      const other=[...runs.values()].filter(r=>String(r.id)!==owner.runId&&Date.parse(r.created_at)>=config.activation.notBeforeMs);if(other.length)fail('BUDGET_ACTIONS_GENESIS_WITH_PRIOR_PRODUCERS');
+      if(matching.some(a=>!zeroPauseArtifacts.has(String(a.id)))||allIntents.size||observed.state.anchorRevision!==0||observed.state.sha256!==genesisSha)fail('BUDGET_ACTIONS_GENESIS_WITH_PRIOR_PRODUCERS');
+      const other=[...runs.values()].filter(r=>String(r.id)!==owner.runId&&Date.parse(r.created_at)>=config.activation.notBeforeMs&&!zeroProviderRuns.has(String(r.id)));if(other.length)fail('BUDGET_ACTIONS_GENESIS_WITH_PRIOR_PRODUCERS');
       const wrapper=sealed({schemaVersion:1,purpose:hostedPurpose.genesis,stateKind:'genesis',provenance:provenance(run,definition,owner,repository),payload:observed.state,history,
         previousAnchorRef:null});
       const ack=await upload(wrapper,artifactName('genesis',profile,owner,0));genesis=decodeRaw(ack,'anchor.json',run,ack.artifact.name,fail);
@@ -338,6 +370,7 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
     const before=context.state,at=clock.nowInterval(),previous=context.latest??context.genesis;
     const intent=createBudgetAnchorIntent({before,after,policy,owner,chunkId,operation,proof,serverTime:at,genesisStateSha256:genesisSha,previousAnchorSha256:context.latest?.body.payload.sha256??null});
     const history=clone(context.history),previousAnchorRef=refFor(previous),intentWrapper=sealed({schemaVersion:1,purpose:hostedPurpose.intent,stateKind:'intent',provenance:provenance(run,definition,owner,repository),payload:intent,history,previousAnchorRef});
+    if(onBudgetIntent!==null){if(typeof onBudgetIntent!=='function')fail('BUDGET_ACTIONS_INTENT_JOURNAL_REQUIRED');await onBudgetIntent({operation,chunkId,anchorRevision:after.anchorRevision,owner:clone(owner),maxStarts:reservation?.maxStarts??0,stateSha256:after.sha256,intentSha256:intent.sha256,intentArtifactName:intent.artifactName});}
     await upload(intentWrapper,intent.artifactName);
     let put;
     try{put=await api(filePath,'PUT',{message:`ECI ${profile} budget anchored revision ${after.anchorRevision}`,branch:scope.branch,sha:context.file.sha,content:Buffer.from(JSON.stringify(after)+'\n').toString('base64')});}
@@ -375,7 +408,7 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
         if(!Number.isSafeInteger(maxStarts)||maxStarts<1||maxStarts>policy.maxChunkStarts||issued>=64)fail('BUDGET_ACTIONS_REQUEST_INVALID');
         let context=await discover();context=await accounting(context);await freshPolicy();
         const at=clock.nowInterval(),revision=context.state.anchorRevision+1,chunkId=`r${owner.runId}-${owner.processNonce}-${revision}`;
-        let reduced;try{reduced=reserveBudgetChunk(context.state.ledger,policy,{owner,chunkId,maxStarts,requestClass,serverTime:at,
+        let reduced;try{reduced=reserveAnchoredBudgetChunk(context.state,policy,{owner,chunkId,maxStarts,requestClass,serverTime:at,
           notBeforeMs:at.latestMs+policy.clockSafetyMs,notAfterMs:at.latestMs+policy.clockSafetyMs+policy.maxGrantDurationMs});}
         catch(error){
           if(error.code==='BUDGET_ROLLING_CAP_EXHAUSTED'){
@@ -385,7 +418,7 @@ export async function createAnchoredBudgetStoreImplementation({policy:inputPolic
             await upload(wrapper,artifactName('checkpoint',profile,owner,revision));
           }throw error;
         }
-        const after=wrapAnchoredBudgetAppend(context.state,reduced.ledger,policy),result=await commit(context,after,{proof:{kind:'append',terminalProofs:context.terminalProofs},chunkId,reservation:reduced.reservation});issued++;return result;
+        const after=reduced.state,result=await commit(context,after,{proof:{kind:'append',terminalProofs:context.terminalProofs},chunkId,reservation:reduced.reservation});issued++;return result;
       }catch(error){stopped=error;throw error;}finally{busy=false;}
     },
     async finish(){if(stopped)throw stopped;return freeze({released:false,chargesRefunded:0,reason:'actual-whole-run-terminal-proof-required'});}

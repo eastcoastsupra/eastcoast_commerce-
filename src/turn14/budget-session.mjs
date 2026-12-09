@@ -50,7 +50,7 @@ export async function createBudgetSession({ store, owner = store?.owner, maxStar
     current = { ...granted, consumed: 0 };
     await save({ event: 'reservation-acknowledged', chunkId: granted.reservation.chunkId, maxStarts: granted.reservation.maxStarts,
       notBeforeMs: granted.reservation.notBeforeMs, notAfterMs: granted.reservation.notAfterMs, ledgerSha256: granted.ledgerSha256,
-      responseReconciled: granted.reconciledResponse });
+      responseReconciled: granted.reconciledResponse,...(typeof store.githubUsage==='function'?{githubUsage:store.githubUsage()}:{} ) });
   }
   // Admission of the initial chunk happens before a caller constructs its
   // supplier client/commerce engine, so a known empty budget cannot advance it.
@@ -61,7 +61,10 @@ export async function createBudgetSession({ store, owner = store?.owner, maxStar
       const task = serialized.then(async () => {
         if (closed) fail('BUDGET_SESSION_CLOSED'); if (stopped) throw stopped;
         let at;
-        try { at = store.nowInterval(); } catch (error) { throw error; }
+        try { at = store.nowInterval(); } catch (error) {
+          if(error?.code!=='BUDGET_CLOCK_ANCHOR_EXPIRED'||typeof store.refreshClock!=='function')throw error;
+          await store.refreshClock();at=store.nowInterval();
+        }
         if (!current || current.consumed >= current.reservation.maxStarts || at.latestMs >= current.reservation.notAfterMs) await renew();
         at = store.nowInterval();
         while (at.earliestMs < current.reservation.notBeforeMs) {
@@ -83,7 +86,7 @@ export async function createBudgetSession({ store, owner = store?.owner, maxStar
     },
     snapshot() { return structuredClone({ scopeMode: 'two-known-repositories-only', globalAccountBudgetVerified: false, owner,
       physicalStarts: total, currentChunkId: current?.reservation.chunkId ?? null, currentChunkConsumed: current?.consumed ?? 0,
-      reservations: events.filter(e=>e.event === 'reservation-acknowledged'), chargesRefunded: 0, closed, stoppedCode: stopped?.code ?? null }); },
+      reservations: events.filter(e=>e.event === 'reservation-acknowledged'),...(typeof store.githubUsage==='function'?{githubUsage:store.githubUsage()}:{}), chargesRefunded: 0, closed, stoppedCode: stopped?.code ?? null }); },
     async finish() {
       closed = true; const completion = await store.finish();
       await save({ event: 'process-finished-no-refund', physicalStarts: total, ...completion }); return session.snapshot();

@@ -65,3 +65,19 @@ jobs:
           path: reports/commerce/Summary.json
           retention-days: 30
           if-no-files-found: warn
+      - name: Retain physical request budget evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eci-turn14-budget-evidence-${{ github.run_id }}
+          path: reports/budget/*.jsonl
+          if-no-files-found: ignore
+          retention-days: 90
+      - name: Retain immutable GitHub initializer pause evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eci-t14-commerce-initializer-pause-${{ github.run_id }}
+          path: reports/budget/github-control-pause.json
+          if-no-files-found: ignore
+          retention-days: 90

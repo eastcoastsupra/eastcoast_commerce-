@@ -157,3 +157,119 @@ test('SDK package fixed path/version, private cache and sanitized failures remai
   await t.test('transport secrets never reach error text or command args',async t=>{const f=await fixture(t);f.failUpload('before');const runtime=await f.create();
     await assert.rejects(runtime.upload({name:f.name(),files:{'intent.json':payload}}),e=>!e.message.includes(f.env.GITHUB_TOKEN)&&!e.message.includes(f.env.ACTIONS_RUNTIME_TOKEN));assert.equal(f.downloadCalls.length,0);});
 });
+
+test('exact-head source proof and definition identity are reused, while each cached receipt requires fresh run and membership reads',async t=>{
+  const f=await fixture(t),runtime=await f.create(),name=f.name();
+  const ack=await runtime.upload({name,files:{'intent.json':payload}}),afterUpload=f.fetchCalls.length;
+  const paths=()=>f.fetchCalls.map(c=>c.path),runPath=`/repos/${f.repository}/actions/runs/1000`,listPath=`${runPath}/artifacts?per_page=100&page=1`;
+  const before=runtime.metrics(),first=await runtime.read({runId:'1000',name,artifactId:ack.artifactId,fileNames:['intent.json']});
+  f.run.updated_at='2026-12-09T12:02:00Z';
+  const second=await runtime.read({runId:'1000',name,artifactId:ack.artifactId,fileNames:['intent.json']});
+  assert.deepEqual(paths().slice(afterUpload),[runPath,listPath,runPath,listPath]);
+  assert.equal(paths().filter(p=>p.includes('/actions/workflows/')).length,1);
+  assert.equal(paths().filter(p=>p.includes('/contents/config/turn14-budget-policy.json')).length,1);
+  assert.equal(paths().filter(p=>p.includes('/contents/config/turn14-budget-host.json')).length,1);
+  assert.equal(runtime.metrics().metadataRequests-before.metadataRequests,4);
+  assert.equal(runtime.metrics().archiveDownloads-before.archiveDownloads,0);
+  assert.equal(f.downloadCalls.length,1,'only the original positively verified upload ZIP is reused');
+  assert.equal(first.run.updated_at,'2026-12-09T12:01:00Z');assert.equal(second.run.updated_at,f.run.updated_at);
+  assert.notEqual(first,second);assert.equal(isBudgetArtifactAck(first),false);assert.equal(isBudgetArtifactAck(second),false);
+  assert.deepEqual(second.files,ack.files);assert.equal(second.archiveSha256,ack.archiveSha256);
+});
+
+test('new historical heads authenticate independently; a different run at an already authenticated exact head only reuses immutable source bytes',async t=>{
+  const f=await fixture(t);f.historical('900');f.historical('901');
+  const name900=f.name('grant',1,'900'),name901=f.name('grant',1,'901');
+  const a=f.commit(name900,'grant.json',payload,{runId:'900'}),b=f.commit(name901,'grant.json',payload,{runId:'901'}),runtime=await f.create();
+  const sourceGets=()=>f.fetchCalls.filter(c=>c.path.includes('/contents/config/')).map(c=>c.path);
+  assert.equal(sourceGets().length,2);
+  const first=await runtime.read({runId:'900',name:name900,artifactId:String(a.id),fileNames:['grant.json']});
+  assert.equal(sourceGets().length,4,'the new exact historical head gets both raw Git-blob source files');
+  const before=f.fetchCalls.length;await runtime.read({runId:'901',name:name901,artifactId:String(b.id),fileNames:['grant.json']});
+  assert.equal(sourceGets().length,4);assert.equal(f.fetchCalls.length-before,2);
+  assert.equal(f.fetchCalls.filter(c=>c.path.includes('/actions/workflows/')).length,1);
+  assert.equal(f.downloadCalls.length,2,'each distinct immutable archive still needs its first verified ZIP');
+  f.runs.get('900').conclusion='cancelled';f.runs.get('900').updated_at='2026-12-09T12:03:00Z';
+  const fresh=await runtime.read({runId:'900',name:name900,artifactId:String(a.id),fileNames:['grant.json']});
+  assert.equal(first.run.conclusion,'success');assert.equal(fresh.run.conclusion,'cancelled');assert.equal(fresh.run.updated_at,'2026-12-09T12:03:00Z');
+  assert.equal(f.downloadCalls.length,2);assert.equal(isBudgetArtifactAck(fresh),false);
+});
+
+test('cached raw bytes never bypass current-run liveness or newly invalid historical identity',async t=>{
+  for(const [label,change] of [
+    ['completed current run',f=>{f.run.status='completed';f.run.conclusion='success';}],
+    ['cancelled current run',f=>{f.run.status='completed';f.run.conclusion='cancelled';}],
+    ['rerun',f=>{f.run.run_attempt=2;}],['changed head',f=>{f.run.head_sha='b'.repeat(40);}]
+  ])await t.test(label,async t=>{
+    const f=await fixture(t),runtime=await f.create(),name=f.name(),a=f.commit(name,'intent.json',payload);
+    await runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+    const downloads=f.downloadCalls.length,calls=f.fetchCalls.length;change(f);
+    await rejectsCode(runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']}),'BUDGET_ARTIFACT_RUN_UNVERIFIED');
+    assert.equal(f.downloadCalls.length,downloads);assert.equal(f.fetchCalls.length,calls+1,'liveness is a new metadata GET before any cached archive can be returned');
+  });
+  await t.test('a changed historical head cannot reuse a previous head proof',async t=>{
+    const f=await fixture(t);f.historical('900');const name=f.name('grant',1,'900'),a=f.commit(name,'grant.json',payload,{runId:'900'}),runtime=await f.create();
+    await runtime.read({runId:'900',name,artifactId:String(a.id),fileNames:['grant.json']});
+    f.runs.get('900').head_sha='d'.repeat(40);
+    f.patch(`?ref=${'d'.repeat(40)}`,v=>({...v,sha:'0'.repeat(40)}));
+    const calls=f.fetchCalls.length,downloads=f.downloadCalls.length;
+    await rejectsCode(runtime.read({runId:'900',name,artifactId:String(a.id),fileNames:['grant.json']}),'BUDGET_ARTIFACT_SOURCE_UNVERIFIED');
+    assert.ok(f.fetchCalls.slice(calls).some(c=>c.path.endsWith(`?ref=${'d'.repeat(40)}`)));
+    assert.equal(f.downloadCalls.length,downloads);
+  });
+});
+
+test('deletion, expiry, duplicate membership and immutable artifact identity changes hold even after the ZIP was cached',async t=>{
+  for(const [label,change,code] of [
+    ['deleted',f=>{f.artifacts.splice(0,1);},'BUDGET_ARTIFACT_MEMBERSHIP_MISSING'],
+    ['expired',f=>{f.artifacts[0].expired=true;},'BUDGET_ARTIFACT_MEMBERSHIP_UNVERIFIED'],
+    ['foreign head',f=>{f.artifacts[0].workflow_run.head_sha='d'.repeat(40);},'BUDGET_ARTIFACT_MEMBERSHIP_UNVERIFIED'],
+    ['different size',f=>{f.artifacts[0].size_in_bytes++;},'BUDGET_ARTIFACT_IMMUTABLE_IDENTITY_CHANGED'],
+    ['renamed',f=>{f.artifacts[0].name=f.name('intent',2);},'BUDGET_ARTIFACT_MEMBERSHIP_MISSING'],
+    ['ambiguous',f=>{f.artifacts.push({...structuredClone(f.artifacts[0]),id:9999});},'BUDGET_ARTIFACT_MEMBERSHIP_AMBIGUOUS'],
+    ['replacement identity',f=>{f.artifacts[0].id=9999;},'BUDGET_ARTIFACT_MEMBERSHIP_UNVERIFIED']
+  ])await t.test(label,async t=>{
+    const f=await fixture(t),runtime=await f.create(),name=f.name(),a=f.commit(name,'intent.json',payload),artifactId=String(a.id);
+    await runtime.read({runId:'1000',name,artifactId,fileNames:['intent.json']});const calls=f.fetchCalls.length,downloads=f.downloadCalls.length;
+    change(f);await rejectsCode(runtime.read({runId:'1000',name,artifactId,fileNames:['intent.json']}),code);
+    assert.equal(f.fetchCalls.length,calls+2,'a fresh run and full membership read precede the cached ZIP lookup');
+    assert.equal(f.downloadCalls.length,downloads,'invalid fresh evidence never downloads or returns a cached receipt');
+  });
+});
+
+test('archive/source caches are private to one runtime and never substitute for a second runtime independently authenticating the server evidence',async t=>{
+  const f=await fixture(t),name=f.name(),a=f.commit(name,'intent.json',payload),runtime=await f.create();
+  const one=await runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+  const calls=f.fetchCalls.length,second=await f.create();
+  const two=await second.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+  assert.equal(f.fetchCalls.length-calls,6,'new runtime independently reads actual run/definition/source, then fresh run/membership');
+  assert.equal(f.downloadCalls.length,2);assert.equal(two.fileSha256['intent.json'],one.fileSha256['intent.json']);
+  assert.equal(isBudgetArtifactAck(two),false);assert.equal(isBudgetArtifactReceipt(two),true);
+});
+
+test('an optional server archive digest is verified before caching and is part of fresh immutable identity without changing receipt schema',async t=>{
+  await t.test('matching server digest keeps the receipt shape and permits checked cache reuse',async t=>{
+    const f=await fixture(t),name=f.name(),a=f.commit(name,'intent.json',payload);a.digest=`sha256:${sha(f.archives.get(a.id))}`;
+    const runtime=await f.create(),first=await runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+    const second=await runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+    assert.equal(first.archiveSha256,a.digest.slice(7));assert.equal(second.archiveSha256,first.archiveSha256);assert.equal(f.downloadCalls.length,1);
+    assert.deepEqual(Object.keys(first.artifact).sort(),['expired','id','name','size_in_bytes','workflow_run'].sort());
+  });
+  for(const [label,value,code] of [
+    ['changed valid digest',`sha256:${'0'.repeat(64)}`,'BUDGET_ARTIFACT_IMMUTABLE_IDENTITY_CHANGED'],
+    ['removed digest',null,'BUDGET_ARTIFACT_IMMUTABLE_IDENTITY_CHANGED'],
+    ['invalid digest encoding','not-a-server-sha256','BUDGET_ARTIFACT_MEMBERSHIP_UNVERIFIED']
+  ])await t.test(label,async t=>{
+    const f=await fixture(t),name=f.name(),a=f.commit(name,'intent.json',payload);a.digest=`sha256:${sha(f.archives.get(a.id))}`;
+    const runtime=await f.create();await runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+    a.digest=value;const calls=f.fetchCalls.length;
+    await rejectsCode(runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']}),code);
+    assert.equal(f.fetchCalls.length,calls+2);assert.equal(f.downloadCalls.length,1);
+  });
+  await t.test('a first raw ZIP cannot be cached under a contradictory server digest',async t=>{
+    const f=await fixture(t),name=f.name(),a=f.commit(name,'intent.json',payload);a.digest=`sha256:${'0'.repeat(64)}`;
+    const runtime=await f.create();await rejectsCode(runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']}),'BUDGET_ARTIFACT_ACK_DIGEST_MISMATCH');
+    a.digest=`sha256:${sha(f.archives.get(a.id))}`;const recovered=await runtime.read({runId:'1000',name,artifactId:String(a.id),fileNames:['intent.json']});
+    assert.equal(f.downloadCalls.length,2,'the rejected ZIP never became a verified cache entry');assert.equal(isBudgetArtifactAck(recovered),false);
+  });
+});

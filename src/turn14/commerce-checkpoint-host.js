@@ -35,7 +35,7 @@ export const COMMERCE_CHECKPOINT_RUNTIME_FILES = Object.freeze([
   'package.json', 'scripts/SyncCommerce.mjs', 'src/config/sites.js', 'src/lib/env.js', 'src/lib/http.js', 'src/lib/normalize.js',
   'src/sync/catalogMatch.js', 'src/sync/commercePolicy.js', 'src/sync/content.js', 'src/sync/eligibility.js',
   'src/sync/importProducts.js', 'src/sync/promotionCheck.js', 'src/sync/updatePrices.js',
-  'src/turn14/availability.js', 'src/turn14/budget-git-history.mjs', 'src/turn14/budget-ledger-core.mjs', 'src/turn14/budget-ledger-store.mjs', 'src/turn14/budget-session.mjs',
+  'src/turn14/availability.js', 'src/turn14/budget-git-history.mjs', 'src/turn14/budget-ledger-core.mjs', 'src/turn14/budget-ledger-store.mjs', 'src/turn14/budget-session.mjs', 'src/turn14/budget-github-rate.mjs', 'src/turn14/budget-initializer-pause.mjs',
   'src/turn14/budget-anchor-core.mjs','src/turn14/budget-actions-store.mjs','src/turn14/budget-artifact-runtime.mjs','src/turn14/budget-producer-source.mjs',
   'src/turn14/catalog-item-checkpoint.js', 'src/turn14/client.js', 'src/turn14/commerce-budget-host.js',
   'src/turn14/commerce-checkpoint-host.js', 'src/turn14/commerce-resumable-catalog.js', 'src/turn14/commerceCatalog.js', 'src/turn14/content.js',
