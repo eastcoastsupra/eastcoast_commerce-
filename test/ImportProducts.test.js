@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { importSiteProducts } from "../src/sync/importProducts.js";
 
 const item = {
-  itemId: "100", brand: "Chemical Guys", sku: "CHEM-HS16", mpn: "HS-16", unitsPerSku: 1,
+  itemId: "100", brandId: "1", brand: "Chemical Guys", sku: "CHEM-HS16", mpn: "HS-16", unitsPerSku: 1,
   description: "Chemical Guys HydroSpeed 16oz", category: "Detailing & Care",
   active: true, canPurchase: true, currency: "USD", map: 20, msrp: 25, cost: 10,
   targets: ["eastcoastsupra"], sourceEvidence: { pricingStatus: "matched", mapStatus: "valid" },
@@ -12,6 +12,12 @@ const item = {
 };
 const site = { key: "eastcoastsupra", name: "East Coast Supra", domain: "eastcoastsupra.com" };
 const shippingPolicy = { verified: true, sourceWeightUnit: "LB", siteWeightUnits: { eastcoastsupra: "KG" } };
+const evidence = { verified: true, evidenceUrl: "https://manufacturer.example/verified-terms" };
+const eligibilityPolicy = { schemaVersion: 1, enabled: true, stores: { eastcoastsupra: {
+  authorizedBrands: [{ ...evidence, brandId: "1", imagesLicensed: true }],
+  approvedItems: ["100", "101"].map(itemId => ({ ...evidence, itemId, brandId: "1", universal: true, universalCategory: "Detailing & Care", labelUniversal: true, applications: [] })),
+  commercialRules: { ...evidence, retailReferenceRule: "verified-map-otherwise-manufacturer-retail", shippingCostsResolved: true, feesResolved: true, marginRequirementsResolved: true, roundingResolved: true }
+} } };
 
 function fixture(options = {}) {
   const events = [];
@@ -69,7 +75,7 @@ function fixture(options = {}) {
 }
 
 const run = (f, overrides = {}) => importSiteProducts({ site, client: f.client, supplierClient: f.supplierClient,
-  products: [], items: [item], apply: true, maxCreates: 1, shippingPolicy, runtime: { sleep: async () => {} }, ...overrides });
+  products: [], items: [item], apply: true, maxCreates: 1, shippingPolicy, eligibilityPolicy, runtime: { sleep: async () => {} }, ...overrides });
 
 test("new imports create hidden, configure media/stock/category, then publish and verify", async () => {
   const f = fixture();

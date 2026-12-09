@@ -4,6 +4,7 @@ import { readItemContent } from "../turn14/content.js";
 import { buildSupplierMatchIndex, buildWixDuplicateIndex, checkCatalogDuplicate } from "./catalogMatch.js";
 import { planCommercePrice, normalizeBrand, normalizeIdentifier } from "./commercePolicy.js";
 import { escapeHtml, plainText, productSeo, supplierProductName } from "./content.js";
+import { checkImportAuthorization } from "./eligibility.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const key = (value) => normalizeBrand(value);
@@ -42,7 +43,7 @@ export function importEligibility(item, site) {
 
 /** Keep manufacturer warnings complete. Long marketing copy can be omitted,
  * while the source application text and exact part identity remain intact. */
-export function importDescription(item, content) {
+export function importDescription(item, content, { universal = false } = {}) {
   const all = content.descriptions.map((entry) => ({ type: plainText(entry.type), text: plainText(entry.description) }))
     .filter((entry) => entry.text);
   const warnings = all.filter((entry) => /prop\s*65|proposition\s*65|warning|california/iu.test(`${entry.type} ${entry.text}`));
@@ -50,6 +51,7 @@ export function importDescription(item, content) {
     return { ok: false, reason: "manufacturer-warning-text-missing" };
   }
   const pieces = [
+    ...(universal ? ["<p><strong>Universal product.</strong> Check the manufacturer's specifications and installation requirements for your application.</p>"] : []),
     `<p>${escapeHtml(plainText(item.description))}</p>`,
     `<p><strong>Manufacturer:</strong> ${escapeHtml(item.brand)}<br><strong>Manufacturer part number:</strong> ${escapeHtml(item.mpn)}</p>`
   ];
@@ -104,7 +106,7 @@ export async function verifyNewProduct(client, id, expected, runtime = { sleep }
  */
 export async function importSiteProducts({ site, client, supplierClient, products, items,
   apply = false, maxCreates = 0, onProgress = async () => {}, runtime = { sleep },
-  shippingPolicy = { verified: false } } = {}) {
+  shippingPolicy = { verified: false }, eligibilityPolicy = { enabled: false } } = {}) {
   if (!Number.isSafeInteger(maxCreates) || maxCreates < 0) throw new Error("Invalid creation cap");
   const summary = newSummary(products);
   const supplierIndex = buildSupplierMatchIndex(items);
@@ -143,6 +145,8 @@ export async function importSiteProducts({ site, client, supplierClient, product
     if (duplicate.status !== "clear") { hold(summary, duplicate.reason); continue; }
     const reason = importEligibility(item, site);
     if (reason) { hold(summary, reason); continue; }
+    const authorizationHold = checkImportAuthorization(item, site, eligibilityPolicy);
+    if (authorizationHold) { hold(summary, authorizationHold); continue; }
     const weight = verifiedProductWeight(item, site, shippingPolicy);
     if (weight === null) { hold(summary, "shipping-weight-or-units-not-verified"); continue; }
     if (knownProducts.length >= 49900) { hold(summary, "store-product-capacity"); continue; }
@@ -158,7 +162,8 @@ export async function importSiteProducts({ site, client, supplierClient, product
         if (/unauthorized/u.test(content.reason ?? "")) { summary.stopped = true; break; }
         continue;
       }
-      const description = importDescription(item, content);
+      const approval = eligibilityPolicy.stores[site.key].approvedItems.find(entry => entry.itemId === item.itemId && entry.brandId === item.brandId);
+      const description = importDescription(item, content, { universal: approval.universal === true });
       if (!description.ok) { hold(summary, description.reason); continue; }
       const availability = await readItemAvailability(supplierClient, item);
       if (!availability.known) {

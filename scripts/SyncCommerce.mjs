@@ -43,6 +43,7 @@ async function checkpoint() {
 async function main() {
   const shipping = JSON.parse(await readFile(new URL("../config/Shipping.json", import.meta.url), "utf8"));
   const promotions = JSON.parse(await readFile(new URL("../config/Promotions.json", import.meta.url), "utf8"));
+  const eligibility = JSON.parse(await readFile(new URL("../config/CatalogEligibility.json", import.meta.url), "utf8"));
   const apiKey = requiredEnv("WIX_API_KEY");
   const contexts = [];
   const existingSkus = [];
@@ -104,6 +105,7 @@ async function main() {
     context.summary.imports = await importSiteProducts({ ...context, supplierClient, items: catalog.items,
       apply: options.apply && options.maxCreates > 0, maxCreates: options.maxCreates,
       shippingPolicy: shipping,
+      eligibilityPolicy: eligibility,
       onProgress: async (counts) => { context.summary.imports = counts; await checkpoint(); } });
     await checkpoint();
     console.log(JSON.stringify({ site: context.site.key, phase: report.phase, counts: context.summary.imports }));

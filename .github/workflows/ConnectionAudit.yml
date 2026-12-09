@@ -1,0 +1,44 @@
+name: Read Only ECI Connection Audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
+  push:
+    branches:
+      - eci-audit-20261209
+    paths:
+      - .github/workflows/ConnectionAudit.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eastcoast-commerce-writes
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run validate
+      - name: Test each production connection and compare existing canaries without writes
+        env:
+          TURN14_CLIENT_ID: ${{ secrets.TURN14_CLIENT_ID }}
+          TURN14_CLIENT_SECRET: ${{ secrets.TURN14_CLIENT_SECRET }}
+          WIX_API_KEY: ${{ secrets.WIX_API_KEY }}
+        run: node scripts/AuditConnections.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eci-connection-audit-${{ github.run_id }}
+          path: reports/connections/Summary.json
+          retention-days: 30
+          if-no-files-found: warn
